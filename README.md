@@ -98,7 +98,7 @@ pnpm dev
 - Interactivity Request URL: `https://<배포 주소>/api/slack/actions`
 - Slash Commands: `/ops` → Request URL `https://<배포 주소>/api/slack/commands`
 - 환경변수: `SLACK_BOT_TOKEN`, `SLACK_SIGNING_SECRET`, `SLACK_OWNER_USER_ID`(버튼·명령을 쓸 수 있고 P1에 멘션할 사람)
-- 버튼은 ops-bot 상태만 바꿉니다. Sentry에는 쓰지 않습니다.
+- '해결됨' 버튼은 ops-bot에서 먼저 닫고, Sentry incident면 Sentry issue도 해결합니다(`PUT /issues/{id}/`, 토큰에 Issue & Event Write 필요). 결과는 원래 메시지에 `해결 처리 · 11/28 03:34 · @담당자 · Sentry도 해결`처럼 적습니다. 권한이 없거나 Sentry 요청이 실패하면 ops-bot에서는 닫힌 채로 `Sentry는 열린 채(토큰 권한 없음)`·`Sentry는 확인 필요(해결 요청 실패)`처럼 적으니 Sentry에서 확인하고 직접 해결합니다. 요청이 실패해도 Sentry에는 반영됐을 수 있어 '확인 필요'로 적습니다. Sentry를 부르기 전에 수집 잠금을 잡고 누른 회차가 아직 닫혀 있는지 다시 봅니다. 그사이 재발로 다시 열렸으면 Sentry는 건드리지 않습니다(`그사이 다시 열림`). 30초 안에 수집 잠금을 못 잡으면 `수집 잠금을 기다리다 못 함`으로, DB가 늦어 시간을 넘기면 `시간 초과`로 남깁니다(다시 읽기 3초·대기 30초·Sentry 5초·잠금 해제 2초·Slack 결과 전송이 함수 제한 60초 안에 듭니다). 버튼이 잠금을 쥔 동안 들어온 수집은 건너뜁니다. 이때 `/ops status`는 '해결 버튼의 잠금이 남아 있음'으로 보여 주고, `/ops collect`는 알림도 나가지 않았으니 다시 실행하라고 알려 줍니다. 음소거 버튼은 ops-bot 안에서만 동작합니다.
 
 ### Slack 명령 `/ops`
 

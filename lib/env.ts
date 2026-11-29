@@ -46,6 +46,16 @@ const schema = z.object({
 });
 
 /**
+ * Slack 버튼 처리에 쓰는 Sentry 설정. 없거나 형식이 틀리면 null이다.
+ * 그때 버튼은 ops-bot 안에서만 닫고, 메시지에 Sentry는 그대로라고 적는다.
+ */
+export function loadSentryConfig(env: Record<string, string | undefined>): SentryConfig | null {
+  const parsed = schema.pick({ SENTRY_ORG: true, SENTRY_TOKEN: true }).safeParse(env);
+  if (!parsed.success || !parsed.data.SENTRY_ORG || !parsed.data.SENTRY_TOKEN) return null;
+  return { org: parsed.data.SENTRY_ORG, token: parsed.data.SENTRY_TOKEN };
+}
+
+/**
  * collect가 쓰는 환경변수를 한 번에 검사한다. 하나라도 틀리면 그 이름들을 담아 던진다.
  * Sentry는 Sentry를 쓰는 target이 있을 때만 필요하다. heartbeat는 운영에만 둔다. Claude 키는 선택이다.
  */

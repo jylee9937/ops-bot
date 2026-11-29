@@ -9,11 +9,13 @@ import {
 import type { CollectEnv } from "./env";
 import {
   acquireLock,
+  COLLECT_LOCK_NAME,
   getCursor,
   ingest,
   isDeliveryOverdue,
   listOpenSentryIncidents,
   listOpenUptimeIncidents,
+  lockHolder,
   prepareDb,
   purgeExpired,
   recordDeploys,
@@ -24,6 +26,7 @@ import {
   saveCursor,
   type CollectRun,
   type IngestSummary,
+  type LockHolder,
   type ResolveNotice,
   type RunCaller,
 } from "./incidents";
@@ -45,8 +48,9 @@ import {
 } from "./sources/uptimerobot";
 import { collectVercel } from "./sources/vercel";
 import type { Target } from "./targets";
+import { withTimeout } from "./timeout";
 
-export const LOCK_NAME = "collect";
+export const LOCK_NAME = COLLECT_LOCK_NAME;
 /** 실행 시간 예산. route의 maxDuration(120초)과 잠금 TTL(5분)보다 짧다. */
 export const RUN_BUDGET_MS = 90_000;
 /** 실행마다 사이트당 Sentry 해결 여부를 확인할 열린 incident 수. 실행마다 돌아가며 고른다. */
@@ -60,6 +64,8 @@ const HEARTBEAT_TIMEOUT_MS = 10_000;
 const FRAMES_TIMEOUT_MS = 5_000;
 // 실행 기록은 보조 정보다. 늦으면 기다리지 않고 결과를 돌려준다(route 제한 시간 안에 끝나게).
 const RECORD_TIMEOUT_MS = 5_000;
+// 잠금에 막혔을 때 쥔 쪽을 읽는 시간. 안내 문구용이라 짧게 둔다.
+const HOLDER_READ_TIMEOUT_MS = 2_000;
 
 export type Step = "vercel" | "sentry" | "sentry-status" | "uptime" | "slack" | "slack-update";
 // Slack 단계. 실패해도 바로 heartbeat를 막지 않는다(못 보낸 알림이 15분 넘게 쌓이면 막는다).
@@ -87,6 +93,8 @@ type Counts = { received: number; skipped: number };
 
 export type CollectResult = {
   status: "done" | "locked";
+  // locked일 때 잠금을 쥔 쪽. button이면 그 실행은 수집·알림 전송을 하지 않는다. 읽지 못하면 비운다.
+  lockedBy?: LockHolder;
   steps: StepResult[];
   ingested: IngestSummary;
   // updated: 자동으로 닫혀 고친 메시지 수
@@ -121,15 +129,6 @@ export function reasonOf(error: unknown): string {
   if (error instanceof SourceError || error instanceof SlackError) return error.reason;
   if (error instanceof Error && error.name === "TimeoutError") return "timeout";
   return "internal";
-}
-
-/** 끝나기를 `ms`까지만 기다린다. 넘으면 TimeoutError로 실패한다(작업 자체는 취소하지 못한다). */
-function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(Object.assign(new Error("시간 초과"), { name: "TimeoutError" })), ms);
-  });
-  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
 }
 
 function emptySummary(): IngestSummary {
@@ -197,6 +196,8 @@ export async function runCollect(deps: CollectDeps): Promise<CollectResult> {
   const holder = deps.holder ?? crypto.randomUUID();
   if (!(await acquireLock(db, LOCK_NAME, holder, now))) {
     result.status = "locked";
+    // 안내 문구용이다. 못 읽거나 늦으면 비워 두고 건너뛴 결과를 그대로 돌려준다(Codex 4차 P2).
+    result.lockedBy = (await withTimeout(lockHolder(db, LOCK_NAME, now), HOLDER_READ_TIMEOUT_MS).catch(() => null)) ?? undefined;
     await record("locked");
     return result;
   }

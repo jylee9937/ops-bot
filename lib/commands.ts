@@ -122,7 +122,9 @@ export async function statusReport(db: Client, targets: readonly Target[], now: 
     `• 마지막 heartbeat: ${status.lastHeartbeatAt ? `${kst(status.lastHeartbeatAt)} (${ago(now, status.lastHeartbeatAt)})` : "최근 7일 없음"}`,
   );
   lines.push(`• 수동 수집: ${status.lastSlack ? runLine(status.lastSlack, now, false) : "최근 7일 없음"}`);
-  lines.push(`• 지금 수집 중: ${status.collecting ? "예" : "아니요"}`);
+  lines.push(
+    `• 지금 수집 중: ${status.collecting ? "예" : "아니요"}${status.resolvingInSentry ? " · 해결 버튼의 잠금이 남아 있어 수집은 건너뜀(보통 몇 초, 길면 3분 뒤 풀림)" : ""}`,
+  );
   lines.push(
     `• 미전송 알림: ${status.pending}건${status.overdue ? " · ⚠️ 15분 넘게 못 보낸 알림이 있어 heartbeat를 보내지 않습니다" : ""}`,
   );
@@ -144,7 +146,13 @@ const STEP_NAMES: Record<StepResult["step"], string> = {
 /** 수동 collect 결과. 건수와 단계별 성공만 담는다(incident 내용은 평소처럼 채널 알림으로 나간다). */
 export function collectReport(result: CollectResult, targets: readonly Target[]): string {
   if (result.status === "locked") {
-    return "이미 다른 수집이 돌고 있어 건너뛰었습니다(cron과 겹침). 알림은 그 실행이 보냅니다. 잠시 뒤 `/ops status`로 확인하세요.";
+    // 수집이 쥐었을 때만 '그 실행이 보낸다'고 한다. 버튼은 수집·알림 전송을 하지 않고, 쥔 쪽을 모르면 단정하지 않는다.
+    if (result.lockedBy === "collect") {
+      return "이미 다른 수집이 돌고 있어 건너뛰었습니다(cron과 겹침). 알림은 그 실행이 보냅니다. 잠시 뒤 `/ops status`로 확인하세요.";
+    }
+    const why =
+      result.lockedBy === "button" ? "해결 버튼이 수집 잠금을 쥐고 있어 건너뛰었습니다." : "수집 잠금이 잡혀 있어 건너뛰었습니다.";
+    return `${why} 이번에는 수집도 알림 전송도 하지 않았습니다. 잠시 뒤 \`/ops collect\`를 다시 실행하세요(5분마다 도는 cron도 이어서 합니다).`;
   }
   const nameOf = (id: string) => escapeSlack(targets.find((target) => target.id === id)?.name ?? id);
   const ok = result.steps.filter((step) => step.ok).length;

@@ -4,7 +4,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { createTestDb } from "./__fixtures__/test-db";
 import { DAILY_ANALYSIS_LIMIT, type ClaudeClient } from "./analysis";
 import { reasonOf, rotate, runCollect, STATUS_CHECK_LIMIT, type CollectDeps } from "./collect";
-import { acquireLock, getCursor, ingest, listPending, reserveAnalysisCall } from "./incidents";
+import { acquireLock, BUTTON_LOCK_PREFIX, getCursor, ingest, listPending, reserveAnalysisCall } from "./incidents";
 import { maskLogMessage } from "./mask";
 import { SlackError } from "./slack";
 import { SourceError } from "./sources/shared";
@@ -420,7 +420,38 @@ describe("runCollect", () => {
     await acquireLock(db, "collect", "other-run", at("01:00"));
     const result = await runCollect(deps("01:01"));
 
+    expect(result).toMatchObject({ status: "locked", lockedBy: "collect", steps: [], heartbeat: "skipped" });
+    expect(w.calls).toEqual([]);
+  });
+
+  it("[Codex 2차 P3] 해결 버튼이 잠금을 쥐고 있으면 건너뛰고, 쥔 쪽을 버튼으로 돌려준다", async () => {
+    await acquireLock(db, "collect", `${BUTTON_LOCK_PREFIX}1:abc`, at("01:00"));
+    const result = await runCollect(deps("01:01"));
+
+    expect(result).toMatchObject({ status: "locked", lockedBy: "button", steps: [], heartbeat: "skipped" });
+    expect(w.calls).toEqual([]);
+  });
+
+  it("[Codex 4차 P2] 잠금을 쥔 쪽을 못 읽어도 건너뛴 결과를 돌려준다", async () => {
+    await acquireLock(db, "collect", `${BUTTON_LOCK_PREFIX}1:abc`, at("01:00"));
+    const broken = new Proxy(db, {
+      get(target, property) {
+        if (property === "execute") {
+          return (...args: Parameters<Client["execute"]>) => {
+            const [statement] = args as unknown as [string | { sql: string }];
+            const sql = typeof statement === "string" ? statement : statement.sql;
+            if (sql.startsWith("SELECT holder FROM locks")) return Promise.reject(new Error("일시 오류"));
+            return target.execute(...args);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const result = await runCollect(deps("01:01", { db: broken }));
+
     expect(result).toMatchObject({ status: "locked", steps: [], heartbeat: "skipped" });
+    expect(result.lockedBy).toBeUndefined();
     expect(w.calls).toEqual([]);
   });
 

@@ -17,6 +17,7 @@ import {
 } from "./commands";
 import {
   acquireLock,
+  BUTTON_LOCK_PREFIX,
   ingest,
   recordRun,
   reserveAnalysisCall,
@@ -227,6 +228,14 @@ describe("statusReport", () => {
     // 설정에서 빠진 사이트의 incident는 세지 않는다
     expect(await statusReport(db.db, [{ ...TARGET, id: "site-b" }], at("01:20"))).toContain("• 미전송 알림: 0건");
   });
+
+  it("[Codex 2차·3차 P3] 해결 버튼이 쥔 잠금은 수집 중이 아니라 버튼 잠금이 남았다고 적는다", async () => {
+    await acquireLock(db.db, "collect", `${BUTTON_LOCK_PREFIX}1:abc`, at("01:19"));
+
+    expect(await statusReport(db.db, [TARGET], at("01:20"))).toContain(
+      "• 지금 수집 중: 아니요 · 해결 버튼의 잠금이 남아 있어 수집은 건너뜀(보통 몇 초, 길면 3분 뒤 풀림)",
+    );
+  });
 });
 
 describe("collectReport", () => {
@@ -254,8 +263,24 @@ describe("collectReport", () => {
     );
   });
 
-  it("잠금에 막히면 건너뛰었다고 알린다", () => {
-    expect(collectReport({ ...base, status: "locked", steps: [] }, [TARGET])).toContain("이미 다른 수집이 돌고 있어");
+  it("수집이 쥔 잠금에 막히면 그 실행이 알림을 보낸다고 알린다", () => {
+    const text = collectReport({ ...base, status: "locked", lockedBy: "collect", steps: [] }, [TARGET]);
+    expect(text).toContain("이미 다른 수집이 돌고 있어");
+    expect(text).toContain("알림은 그 실행이 보냅니다");
+  });
+
+  it("[Codex 3차 P3] 쥔 쪽을 모르면 알림을 약속하지 않고 다시 실행하라고 알린다", () => {
+    const text = collectReport({ ...base, status: "locked", steps: [] }, [TARGET]);
+    expect(text).toContain("수집 잠금이 잡혀 있어 건너뛰었습니다");
+    expect(text).toContain("`/ops collect`를 다시 실행하세요");
+    expect(text).not.toContain("그 실행이 보냅니다");
+  });
+
+  it("[Codex 2차 P3] 해결 버튼에 막히면 알림이 나가지 않았으니 다시 실행하라고 알린다", () => {
+    const text = collectReport({ ...base, status: "locked", lockedBy: "button", steps: [] }, [TARGET]);
+    expect(text).toContain("해결 버튼이 수집 잠금을 쥐고 있어 건너뛰었습니다");
+    expect(text).toContain("`/ops collect`를 다시 실행하세요");
+    expect(text).not.toContain("그 실행이 보냅니다");
   });
 });
 

@@ -40,7 +40,7 @@ export async function GET(request: Request): Promise<Response> {
     db = openDb();
     const result = await runCollect({ ...env, db });
     console.info(
-      `[collect] ${result.status} · 단계 ${result.steps.filter((s) => s.ok).length}/${result.steps.length} 성공 · heartbeat ${result.heartbeat}`,
+      `[collect] ${result.status}${result.lockedBy ? `(${result.lockedBy})` : ""} · 단계 ${result.steps.filter((s) => s.ok).length}/${result.steps.length} 성공 · heartbeat ${result.heartbeat}`,
     );
     return Response.json(result);
   } catch (error) {

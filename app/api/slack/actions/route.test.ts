@@ -114,6 +114,35 @@ describe("POST /api/slack/actions", () => {
     expect(responses[0].body).toMatchObject({ replace_original: true });
   });
 
+  it("Sentry를 쓰는 사이트면 Sentry issue도 해결한 뒤 메시지를 바꾼다", async () => {
+    vi.stubEnv("OPS_TARGETS", JSON.stringify([{ ...TARGET, sentry: { project: "example-prod", environment: "production" } }]));
+    vi.stubEnv("SENTRY_ORG", "example-org");
+    vi.stubEnv("SENTRY_TOKEN", "sentry-secret");
+    const calls: Array<{ url: string; method: string; authorization: string | null }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        authorization: new Headers(init?.headers).get("authorization"),
+      });
+      responses.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+      return String(input).startsWith("https://sentry.io/")
+        ? new Response(JSON.stringify({ id: "1", status: "resolved" }))
+        : new Response("ok");
+    });
+
+    expect((await POST(signedRequest(payload()))).status).toBe(200);
+    await runDeferred();
+
+    expect(calls.map(({ url, method }) => `${method} ${url}`)).toEqual([
+      "PUT https://sentry.io/api/0/organizations/example-org/issues/1/",
+      `POST ${RESPONSE_URL}`,
+    ]);
+    expect(calls[0].authorization).toBe("Bearer sentry-secret");
+    expect(JSON.stringify(responses[1].body)).toContain("Sentry도 해결");
+    expect((await getIncident(db.db, 1))?.status).toBe("resolved");
+  });
+
   it("서명이 틀리면 401이고 아무것도 하지 않는다", async () => {
     const response = await POST(signedRequest(payload(), { secret: "wrong-secret" }));
     expect(response.status).toBe(401);

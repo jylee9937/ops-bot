@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDb, migrate } from "./db";
 import {
   acquireLock,
+  BUTTON_LOCK_PREFIX,
   claimNotification,
   claimSlackRequest,
   clearResolveNotice,
@@ -22,6 +23,7 @@ import {
   listClaimed,
   listResolveNotices,
   listPending,
+  lockHolder,
   muteIncident,
   purgeExpired,
   readOpsStatus,
@@ -1129,6 +1131,7 @@ describe("incidents", () => {
         lastSlack: null,
         lastHeartbeatAt: null,
         collecting: false,
+        resolvingInSentry: false,
         pending: 0,
         overdue: false,
         analysisCalls: 0,
@@ -1169,6 +1172,19 @@ describe("incidents", () => {
       expect((await status(at("01:03"))).collecting).toBe(false);
       await releaseLock(db, "collect", "run-1");
       expect((await status(at("01:01"))).collecting).toBe(false);
+    });
+
+    it("[Codex 2차 P3] 해결 버튼이 쥔 잠금은 수집 중이 아니라 Sentry 해결 중으로 본다", async () => {
+      await acquireLock(db, "collect", `${BUTTON_LOCK_PREFIX}7:abc`, at("01:00"));
+      expect(await status(at("01:01"))).toMatchObject({ collecting: false, resolvingInSentry: true });
+      expect(await lockHolder(db, "collect", at("01:01"))).toBe("button");
+      // TTL 3분이 지나면 아무도 쥐고 있지 않다
+      expect(await lockHolder(db, "collect", at("01:03"))).toBeNull();
+
+      await releaseLock(db, "collect", `${BUTTON_LOCK_PREFIX}7:abc`);
+      await acquireLock(db, "collect", "run-1", at("01:00"));
+      expect(await status(at("01:01"))).toMatchObject({ collecting: true, resolvingInSentry: false });
+      expect(await lockHolder(db, "collect", at("01:01"))).toBe("collect");
     });
 
     it("미전송 알림은 넘긴 사이트만 세고, 15분 넘게 기다린 것이 있으면 표시한다", async () => {

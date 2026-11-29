@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EnvError, loadCollectEnv } from "./env";
+import { EnvError, loadCollectEnv, loadSentryConfig } from "./env";
 
 const TARGETS = [
   {
@@ -138,5 +138,27 @@ describe("loadCollectEnv", () => {
 
   it("[리뷰 P3-6] Sentry org slug에 밑줄을 허용한다", () => {
     expect(loadCollectEnv(env({ SENTRY_ORG: "example_org" })).sentry?.org).toBe("example_org");
+  });
+});
+
+describe("loadSentryConfig", () => {
+  it("버튼 처리에 쓸 Sentry 설정을 돌려준다", () => {
+    expect(loadSentryConfig({ SENTRY_ORG: "example-org", SENTRY_TOKEN: "sentry-secret-value" })).toEqual({
+      org: "example-org",
+      token: "sentry-secret-value",
+    });
+  });
+
+  it.each([
+    ["org 없음", { SENTRY_TOKEN: "sentry-secret-value" }],
+    ["토큰 없음", { SENTRY_ORG: "example-org" }],
+    ["빈 값", { SENTRY_ORG: "", SENTRY_TOKEN: "" }],
+    ["org 형식 틀림", { SENTRY_ORG: "Example Org", SENTRY_TOKEN: "sentry-secret-value" }],
+  ])("%s이면 null(버튼은 ops-bot 안에서만 닫는다)", (_name, values) => {
+    expect(loadSentryConfig(values)).toBeNull();
+  });
+
+  it("다른 변수가 틀려도 Sentry 설정은 읽는다", () => {
+    expect(loadSentryConfig({ ...env(), VERCEL_TEAM_ID: "wrong" })).toMatchObject({ org: "example-org" });
   });
 });
