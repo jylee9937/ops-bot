@@ -4,10 +4,20 @@ import Anthropic from "@anthropic-ai/sdk";
 import { createTestDb } from "./__fixtures__/test-db";
 import { DAILY_ANALYSIS_LIMIT, type ClaudeClient } from "./analysis";
 import { reasonOf, rotate, runCollect, STATUS_CHECK_LIMIT, type CollectDeps } from "./collect";
-import { acquireLock, BUTTON_LOCK_PREFIX, getCursor, ingest, listPending, reserveAnalysisCall } from "./incidents";
+import {
+  acquireLock,
+  BUTTON_LOCK_PREFIX,
+  getCursor,
+  ingest,
+  listPending,
+  listRecoveredDeployFailures,
+  recordDeploys,
+  reserveAnalysisCall,
+} from "./incidents";
 import { maskLogMessage } from "./mask";
 import { SlackError } from "./slack";
 import { SourceError } from "./sources/shared";
+import { deployFailedSignal } from "./sources/vercel";
 import type { Target } from "./targets";
 
 const at = (time: string) => new Date(`2026-11-09T${time}:00.000Z`);
@@ -489,6 +499,87 @@ describe("runCollect", () => {
       "sentry:103:resolved",
       "sentry:104:open",
     ]);
+  });
+
+  describe("배포 실패 자동 해결(D25)", () => {
+    const deploy = (id: string, state: string, created: string, ready: string) => ({
+      ...deployment(id, state),
+      created: at(created).getTime(),
+      ready: at(ready).getTime(),
+    });
+    const statusOf = async (fingerprint: string) => {
+      const { rows } = await db.execute({
+        sql: "SELECT status, resolve_notice FROM incidents WHERE fingerprint = ?",
+        args: [fingerprint],
+      });
+      return rows[0] ? `${rows[0].status}:${rows[0].resolve_notice ?? "-"}` : "none";
+    };
+
+    it("같은 사이트의 더 나중 배포가 성공하면 실패 알림을 닫고 메시지를 고친다", async () => {
+      w.state.slackChannelId = "C0OPSA1";
+      w.state.deployments = [deploy("dpl_bad", "ERROR", "00:50", "00:52")];
+      await runCollect(deps("01:00"));
+      expect(w.slack).toHaveLength(1);
+      expect(w.slack[0].text).toContain("[P1][사이트 A] 배포 실패 (BUILD_FAILED)");
+
+      w.state.deployments = [deploy("dpl_good", "READY", "01:20", "01:25"), deploy("dpl_bad", "ERROR", "00:50", "00:52")];
+      const result = await runCollect(deps("01:30"));
+
+      expect(await statusOf("vercel:dpl_bad:ERROR")).toBe("resolved:-");
+      expect(result.ingested.resolved).toBe(1);
+      expect(w.updates.map(({ text }) => text)).toEqual(["[P1][사이트 A] 다음 배포가 성공해 닫음 · 11/09 10:30"]);
+      expect(w.updates[0].body).not.toContain("resolve");
+      // 성공 한 줄도 따로 간다
+      expect(w.slack.map((m) => m.text)).toContain("[배포][사이트 A] 완료 · 11/09 10:25");
+    });
+
+    it("실패보다 먼저 만든 배포의 성공으로는 닫지 않는다", async () => {
+      w.state.deployments = [deploy("dpl_bad", "ERROR", "00:50", "00:58"), deploy("dpl_old", "READY", "00:40", "00:55")];
+      await runCollect(deps("01:00"));
+      expect(await statusOf("vercel:dpl_bad:ERROR")).toBe("open:-");
+    });
+
+    it("같은 실행에서 실패와 그 뒤 배포의 성공을 함께 보면 실패 알림을 보내지 않는다", async () => {
+      w.state.deployments = [deploy("dpl_good", "READY", "00:53", "00:56"), deploy("dpl_bad", "ERROR", "00:50", "00:52")];
+      await runCollect(deps("01:00"));
+      expect(await statusOf("vercel:dpl_bad:ERROR")).toBe("resolved:-");
+      expect(w.slack.map((m) => m.text)).toEqual(["[배포][사이트 A] 완료 · 11/09 09:56"]);
+    });
+
+    it("다른 사이트의 배포 성공으로는 닫지 않는다", async () => {
+      w.state.deployments = [deploy("dpl_bad", "ERROR", "00:50", "00:52")];
+      await runCollect(deps("01:00", { targets: [TARGET] }));
+      await recordDeploys(
+        db,
+        [{ target: "site-b", deploymentId: "dpl_b", sha: null, state: "READY", createdAt: at("01:10").toISOString(), readyAt: at("01:12").toISOString() }],
+        at("01:15"),
+      );
+      w.state.deployments = [deploy("dpl_bad", "ERROR", "00:50", "00:52")];
+      await runCollect(deps("01:20", { targets: [TARGET] }));
+      expect(await statusOf("vercel:dpl_bad:ERROR")).toBe("open:-");
+    });
+
+    it("webhook으로만 받은 실패(배포 기록 없음)는 알림의 처음 시각보다 나중 배포로 닫는다", async () => {
+      const signal = deployFailedSignal("site-a", {
+        deploymentId: "dpl_hook",
+        link: null,
+        firstSeen: at("01:00").toISOString(),
+        lastSeen: at("01:00").toISOString(),
+      });
+      await ingest(db, TARGET, [signal], at("01:00"));
+      await recordDeploys(
+        db,
+        [{ target: "site-a", deploymentId: "dpl_early", sha: null, state: "READY", createdAt: at("00:59").toISOString(), readyAt: at("01:01").toISOString() }],
+        at("01:02"),
+      );
+      expect(await listRecoveredDeployFailures(db, "site-a", 10)).toEqual([]);
+      await recordDeploys(
+        db,
+        [{ target: "site-a", deploymentId: "dpl_late", sha: null, state: "READY", createdAt: at("01:05").toISOString(), readyAt: at("01:07").toISOString() }],
+        at("01:08"),
+      );
+      expect((await listRecoveredDeployFailures(db, "site-a", 10)).map((i) => i.fingerprint)).toEqual(["vercel:dpl_hook:ERROR"]);
+    });
   });
 
   it("Sentry에서 닫힌 incident의 알림 메시지를 이유에 맞게 고친다", async () => {

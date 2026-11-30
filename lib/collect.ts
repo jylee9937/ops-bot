@@ -15,6 +15,7 @@ import {
   isDeliveryOverdue,
   listOpenSentryIncidents,
   listOpenUptimeIncidents,
+  listRecoveredDeployFailures,
   lockHolder,
   prepareDb,
   purgeExpired,
@@ -158,7 +159,7 @@ export function rotate<T>(items: readonly T[], now: Date, limit: number): T[] {
 }
 
 /**
- * 5분마다 한 번: 잠금 → 사이트마다 Vercel 배포 기록·배포 실패 → Sentry issue → Sentry 해결 확인
+ * 5분마다 한 번: 잠금 → 사이트마다 Vercel 배포 기록·배포 실패(다음 배포가 성공했으면 닫음) → Sentry issue → Sentry 해결 확인
  * → Slack 전송 → 배포 성공 알림 → 자동으로 닫힌 알림 메시지 고치기 → 보관 기간 정리 → heartbeat → 잠금 해제.
  * 출처 하나가 실패해도 나머지는 계속한다. 실패한 출처는 커서를 옮기지 않아 다음 실행이 다시 읽는다.
  * heartbeat는 모든 수집 단계가 성공하고 15분 넘게 못 보낸 알림이 없을 때만 보낸다(D21).
@@ -250,6 +251,12 @@ export async function runCollect(deps: CollectDeps): Promise<CollectResult> {
         const collected = await collectVercel(target.id, target.vercel, vercel, { cursor, now, ...request });
         await recordDeploys(db, collected.deploys, now);
         addSummary(result.ingested, await ingest(db, target, collected.signals, now));
+        // 더 나중 배포가 성공했으면 앞선 배포 실패 알림을 닫는다(D25). 같은 실행에서 만든 실패도 포함한다.
+        for (const incident of await listRecoveredDeployFailures(db, target.id, MAX_OPEN_SCAN)) {
+          if (await resolveIncident(db, target.id, incident.fingerprint, now, incident.episode, "deploy_recovered")) {
+            result.ingested.resolved++;
+          }
+        }
         if (collected.nextCursor && collected.skipped === 0) {
           await saveCursor(db, target.id, "vercel", collected.nextCursor, now);
         }
