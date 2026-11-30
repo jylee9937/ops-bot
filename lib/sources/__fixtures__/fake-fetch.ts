@@ -2,10 +2,15 @@
 export function fakeFetch(responses: Array<Response | Error>) {
   const urls: URL[] = [];
   const authorization: Array<string | null> = [];
+  const methods: string[] = [];
+  // JSON 본문은 파싱해서, 없으면 undefined로 남긴다.
+  const bodies: unknown[] = [];
 
   const impl: typeof fetch = async (input, init) => {
     urls.push(new URL(String(input)));
     authorization.push(new Headers(init?.headers).get("authorization"));
+    methods.push(init?.method ?? "GET");
+    bodies.push(typeof init?.body === "string" ? JSON.parse(init.body) : undefined);
     if (init?.signal?.aborted) throw init.signal.reason;
 
     const next = responses.shift();
@@ -14,7 +19,7 @@ export function fakeFetch(responses: Array<Response | Error>) {
     return next;
   };
 
-  return { impl, urls, authorization };
+  return { impl, urls, authorization, methods, bodies };
 }
 
 export function jsonResponse(body: unknown, init?: ResponseInit): Response {

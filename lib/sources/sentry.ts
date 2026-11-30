@@ -15,6 +15,7 @@ import {
   isoDate,
   MAX_PAGES,
   nonNegativeInt,
+  sendJson,
   SourceError,
   windowStart,
   type CollectOptions,
@@ -23,6 +24,12 @@ import {
 
 export type SentryConfig = { org: string; token: string };
 export type SentryIssueStatus = "unresolved" | "resolved" | "ignored" | "missing" | "other";
+/** 버튼으로 해결을 요청한 결과. 지워진 issue는 해결할 것이 없어 missing이다. */
+export type SentryResolveResult = "resolved" | "missing";
+export type ResolveSentry = (issueId: string) => Promise<SentryResolveResult>;
+
+// Sentry issue id는 숫자다. 다른 글자가 들어오면 주소에 넣지 않는다.
+const ISSUE_ID = /^\d{1,20}$/;
 
 const API = "https://sentry.io/api/0/organizations";
 const PAGE_SIZE = "100";
@@ -227,4 +234,40 @@ export async function fetchSentryIssueStatus(
   return status === "unresolved" || status === "resolved" || status === "ignored"
     ? status
     : "other";
+}
+
+/**
+ * Slack '해결됨' 버튼으로 닫을 때 Sentry issue도 해결한다. 토큰에 `event:write`가 있어야 한다.
+ * 권한이 없으면 SourceError(`auth`). 404는 missing(issue가 지워졌거나 org 설정이 달라 확인이 필요하다).
+ * Sentry는 성공하면 바뀐 issue를 돌려준다. 그 상태가 `resolved`일 때만 해결로 본다(Codex 리뷰 P2).
+ */
+export async function resolveSentryIssue(
+  config: SentryConfig,
+  issueId: string,
+  request: RequestOptions = {},
+): Promise<SentryResolveResult> {
+  if (!ISSUE_ID.test(issueId)) throw new SourceError("sentry", "bad_request");
+  const url = new URL(`${API}/${encodeURIComponent(config.org)}/issues/${issueId}/`);
+
+  let body: unknown;
+  try {
+    body = await sendJson("sentry", url, config.token, "PUT", { status: "resolved" }, request);
+  } catch (error) {
+    if (error instanceof SourceError && error.status === 404) return "missing";
+    throw error;
+  }
+
+  const parsed = z.object({ status: z.literal("resolved") }).safeParse(body);
+  if (!parsed.success) throw new SourceError("sentry", "invalid_response");
+  return "resolved";
+}
+
+// 버튼 처리는 Slack 응답까지 route 시간 안에 끝나야 한다. 수집 요청(10초)보다 짧게 끊는다.
+export const SENTRY_RESOLVE_TIMEOUT_MS = 5_000;
+
+/** 버튼 처리에 넘길 해결 함수. Sentry 설정이 없으면 없음. */
+export function sentryResolver(config: SentryConfig | null): ResolveSentry | undefined {
+  return config
+    ? (issueId) => resolveSentryIssue(config, issueId, { signal: AbortSignal.timeout(SENTRY_RESOLVE_TIMEOUT_MS) })
+    : undefined;
 }

@@ -74,6 +74,45 @@ export async function getJson(
   }
 }
 
+/**
+ * 바꾸는 요청 하나(JSON 본문). 실패는 getJson과 같은 SourceError로 알린다.
+ * 응답 본문을 JSON으로 읽어 돌려준다. 형식은 부른 쪽이 본다. 읽지 못하면 형식 오류다.
+ */
+export async function sendJson(
+  source: SignalSource,
+  url: URL,
+  token: string,
+  method: "PUT",
+  payload: unknown,
+  { fetchImpl = fetch, signal }: RequestOptions,
+): Promise<unknown> {
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch {
+    throw new SourceError(source, "network");
+  }
+
+  if (!response.ok) throw new SourceError(source, reasonFor(response.status), response.status);
+
+  try {
+    return await response.json();
+  } catch {
+    throw new SourceError(source, "invalid_response", response.status);
+  }
+}
+
 /** 이번 실행이 읽기 시작할 시각. 커서가 없거나 깨졌으면 첫 실행으로 본다. */
 export function windowStart(cursor: string | null, now: Date): Date {
   const parsed = cursor ? Date.parse(cursor) : Number.NaN;

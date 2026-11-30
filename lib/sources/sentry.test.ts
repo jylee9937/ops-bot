@@ -7,7 +7,13 @@ import page2 from "./__fixtures__/sentry-issues.page2.json";
 // 실제 응답(2026-11-09 T9 E2E, 시험 이벤트)에서 org·프로젝트 이름과 id만 예시 값으로 바꾼 것
 import collapsedPage from "./__fixtures__/sentry-issues.collapsed.json";
 import realPage from "./__fixtures__/sentry-issues.real.json";
-import { collectSentry, fetchSentryFrames, fetchSentryIssueStatus } from "./sentry";
+import {
+  collectSentry,
+  fetchSentryFrames,
+  fetchSentryIssueStatus,
+  resolveSentryIssue,
+  sentryResolver,
+} from "./sentry";
 import { MAX_PAGES } from "./shared";
 
 const SENTRY = { project: "example-prod", environment: "production" };
@@ -278,6 +284,83 @@ describe("fetchSentryIssueStatus", () => {
     await expect(fetchSentryIssueStatus(CONFIG, "1001", { fetchImpl: fetch.impl })).rejects.toMatchObject({
       reason: "invalid_response",
     });
+  });
+});
+
+describe("resolveSentryIssue", () => {
+  it("issue를 PUT으로 해결한다", async () => {
+    const fetch = fakeFetch([jsonResponse({ id: "1001", status: "resolved" })]);
+    await expect(resolveSentryIssue(CONFIG, "1001", { fetchImpl: fetch.impl })).resolves.toBe("resolved");
+    expect(fetch.urls[0].origin + fetch.urls[0].pathname).toBe(
+      "https://sentry.io/api/0/organizations/example-org/issues/1001/",
+    );
+    expect(fetch.methods).toEqual(["PUT"]);
+    expect(fetch.bodies).toEqual([{ status: "resolved" }]);
+    expect(fetch.authorization[0]).toBe("Bearer sentry-secret");
+  });
+
+  // Sentry는 성공하면 바뀐 issue를 돌려준다. 확인되지 않은 응답을 해결로 적지 않는다(Codex 리뷰 P2).
+  it.each([
+    ["본문 없음", () => new Response(null, { status: 200 })],
+    ["HTML", () => new Response("<html>ok</html>", { status: 200 })],
+    ["상태 없는 본문", () => jsonResponse({ id: "1001" })],
+    ["상태가 null", () => jsonResponse({ id: "1001", status: null })],
+    ["해결이 아닌 상태", () => jsonResponse({ id: "1001", status: "unresolved" })],
+  ])("%s이면 해결로 보지 않고 형식 오류", async (_name, response) => {
+    const fetch = fakeFetch([response()]);
+    await expect(resolveSentryIssue(CONFIG, "1001", { fetchImpl: fetch.impl })).rejects.toMatchObject({
+      reason: "invalid_response",
+    });
+  });
+
+  it("본문을 읽다 끊기면 형식 오류", async () => {
+    const body = new ReadableStream({
+      start(controller) {
+        controller.error(new DOMException("aborted", "AbortError"));
+      },
+    });
+    const fetch = fakeFetch([new Response(body, { status: 200 })]);
+    await expect(resolveSentryIssue(CONFIG, "1001", { fetchImpl: fetch.impl })).rejects.toMatchObject({
+      reason: "invalid_response",
+    });
+  });
+
+  it("404는 missing(지워졌거나 org 설정이 달라 확인 필요)", async () => {
+    const fetch = fakeFetch([new Response("{}", { status: 404 })]);
+    await expect(resolveSentryIssue(CONFIG, "1001", { fetchImpl: fetch.impl })).resolves.toBe("missing");
+  });
+
+  it.each([
+    [401, "auth"],
+    [403, "auth"],
+    [429, "rate_limit"],
+    [502, "server"],
+  ])("%i이면 %s로 알린다", async (status, reason) => {
+    const fetch = fakeFetch([new Response("{}", { status })]);
+    await expect(resolveSentryIssue(CONFIG, "1001", { fetchImpl: fetch.impl })).rejects.toMatchObject({
+      reason,
+      status,
+    });
+  });
+
+  it("연결이 끊기면 network", async () => {
+    const fetch = fakeFetch([new TypeError("fetch failed")]);
+    await expect(resolveSentryIssue(CONFIG, "1001", { fetchImpl: fetch.impl })).rejects.toMatchObject({
+      reason: "network",
+    });
+  });
+
+  it.each(["1001/../1002", "abc", ""])("숫자가 아닌 id(%j)는 요청하지 않는다", async (issueId) => {
+    const fetch = fakeFetch([]);
+    await expect(resolveSentryIssue(CONFIG, issueId, { fetchImpl: fetch.impl })).rejects.toMatchObject({
+      reason: "bad_request",
+    });
+    expect(fetch.urls).toHaveLength(0);
+  });
+
+  it("설정이 없으면 해결 함수도 없다", () => {
+    expect(sentryResolver(null)).toBeUndefined();
+    expect(sentryResolver(CONFIG)).toBeTypeOf("function");
   });
 });
 

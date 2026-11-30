@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
 import {
   ANALYSIS_TIMEOUT_MS,
@@ -7,7 +8,10 @@ import {
   type Analyzer,
 } from "./analysis";
 import {
+  acquireLock,
   claimPending,
+  BUTTON_LOCK_PREFIX,
+  COLLECT_LOCK_NAME,
   clearResolveNotice,
   clearStaleNotices,
   completeNotification,
@@ -20,6 +24,7 @@ import {
   markNoticeTried,
   muteIncident,
   releaseClaim,
+  releaseLock,
   resolveIncident,
   saveAnalysis,
   type Incident,
@@ -43,7 +48,10 @@ import {
   type SlackMessage,
   type SlackResponse,
 } from "./slack";
+import type { ResolveSentry } from "./sources/sentry";
+import { SourceError } from "./sources/shared";
 import type { Severity, Target } from "./targets";
+import { isTimeoutError, withTimeout } from "./timeout";
 
 /** 실행당 사이트마다 상세 메시지로 보내는 수. 나머지는 묶음 한 건으로 보낸다(D12). */
 export const DETAIL_LIMIT = 5;
@@ -91,9 +99,40 @@ export type Update = (location: { channel: string; ts: string }, message: SlackM
 
 /** 원래 메시지에 남기는 상태(버튼을 누른 뒤나 자동으로 닫힌 뒤). 버튼은 없앤다. */
 export type IncidentState =
-  | { kind: "resolved"; at: Date; by: string }
+  // sentry: 버튼으로 닫을 때 Sentry issue를 어떻게 했는지. Sentry incident가 아니면 없다.
+  | { kind: "resolved"; at: Date; by: string; sentry?: SentryOutcome }
   | { kind: "muted"; until: Date; by: string }
   | { kind: "auto_resolved"; at: Date; notice: ResolveNotice };
+
+/**
+ * 버튼으로 닫을 때 Sentry issue에 한 일. resolved 말고는 Sentry issue가 열린 채일 수 있어 직접 확인해야 한다.
+ * missing = 404(지워졌거나 org 설정이 다름), denied = 토큰에 `event:write`가 없음, busy = 수집 잠금을 30초 안에 못 잡음(수집 또는 다른 버튼),
+ * timeout = 잠금·DB가 늦어 예산을 넘김(Sentry는 부르지 않음),
+ * reopened = 잠금을 잡는 사이 수집이 새 회차로 다시 엶, failed = 그 밖의 실패(Sentry에 닿았는지 모름),
+ * not_configured = Sentry 설정이 없음.
+ */
+export type SentryOutcome =
+  | "resolved"
+  | "missing"
+  | "denied"
+  | "busy"
+  | "timeout"
+  | "reopened"
+  | "failed"
+  | "not_configured";
+
+const SENTRY_OUTCOME_LABEL: Record<SentryOutcome, string> = {
+  resolved: "Sentry도 해결",
+  missing: "Sentry는 확인 필요(issue를 찾지 못함)",
+  denied: "Sentry는 열린 채(토큰 권한 없음)",
+  // 잠금은 수집이나 다른 버튼이 쥐고 있을 수 있다. 누가 쥐었는지는 단정하지 않는다(Codex 4차 P3).
+  busy: "Sentry는 열린 채(수집 잠금을 기다리다 못 함)",
+  timeout: "Sentry는 열린 채(시간 초과)",
+  reopened: "Sentry는 그대로(그사이 다시 열림)",
+  // 요청이 Sentry에 닿은 뒤 응답만 잃었을 수 있어 열렸다고 단정하지 않는다(Codex 3차 P3).
+  failed: "Sentry는 확인 필요(해결 요청 실패)",
+  not_configured: "Sentry는 열린 채(설정 없음)",
+};
 
 const NOTICE_LABEL: Record<ResolveNotice, string> = {
   recovered: "회복 확인",
@@ -253,7 +292,8 @@ function stateSummary(state: IncidentState): string {
 function stateLine(state: IncidentState): string {
   if (state.kind === "auto_resolved") return `${stateSummary(state)} · 자동 처리`;
   const by = isSlackUserId(state.by) ? ` · <@${state.by}>` : "";
-  return `${stateSummary(state)}${by}`;
+  const sentry = state.kind === "resolved" && state.sentry ? ` · ${SENTRY_OUTCOME_LABEL[state.sentry]}` : "";
+  return `${stateSummary(state)}${by}${sentry}`;
 }
 
 export type MessageOptions = {
@@ -704,8 +744,113 @@ function replace(message: SlackMessage): SlackResponse {
   return { replace_original: true, text: message.text, blocks: message.blocks };
 }
 
+const SENTRY_PREFIX = "sentry:";
 /**
- * 버튼 동작을 ops-bot 상태에 반영한다. Sentry에는 쓰지 않는다(D20).
+ * 수집이 잠금을 쥐고 있으면 이만큼까지 기다린다. DB 왕복도 포함한 실제 경과 시간으로 잰다.
+ * route의 maxDuration(60초) 안에 Sentry(5초)·Slack 결과 전송 몫을 남긴다.
+ */
+export const SENTRY_LOCK_WAIT_MS = 30_000;
+const SENTRY_LOCK_RETRY_MS = 1_000;
+// 잠금 해제를 시도하는 횟수와 간격. 끝내 못 풀면 TTL(3분) 뒤 풀리고, 그동안 수집은 건너뛴다.
+const RELEASE_ATTEMPTS = 3;
+const RELEASE_RETRY_MS = 200;
+// 해제 한 번을 기다리는 시간. 다시 읽기 3초 + 대기 30초 + Sentry 5초 + 해제 2초 + Slack 10초가 maxDuration(60초) 안에 든다.
+const RELEASE_TIMEOUT_MS = 2_000;
+// 닫은 뒤 메시지용으로 다시 읽는 시간. 넘으면 누르기 전 행으로 그린다.
+const SHOWN_READ_TIMEOUT_MS = 3_000;
+
+/**
+ * ops-bot에서 닫은 Sentry incident의 issue를 Sentry에서도 해결한다. Sentry incident가 아니면 undefined.
+ * 수집 잠금을 쥔 채 누른 회차가 아직 닫혀 있는지 다시 보고 부른다. 그 사이 수집이 새 회차로 다시 열었으면
+ * Sentry를 건드리지 않는다(새 회차까지 Sentry에서 닫히지 않게 — Codex 리뷰 P1). 잠금을 쥔 동안 수집은 건너뛴다.
+ * 실패해도 ops-bot 상태는 그대로 닫혀 있다. 잠금·DB 오류도 여기서 받아 메시지에 적는다. 이미 닫혀 있어
+ * 버튼을 다시 눌러도 Sentry를 부를 수 없기 때문이다(Codex 2차 P2). 이유만 남긴다(토큰·응답 본문 없음).
+ */
+async function resolveInSentry(
+  db: Client,
+  target: Target,
+  incident: Incident,
+  episode: number,
+  now: Date,
+  { resolveSentry, sleep = wait, clock = Date.now, releaseTimeoutMs = RELEASE_TIMEOUT_MS }: ActionOptions,
+): Promise<SentryOutcome | undefined> {
+  if (!incident.fingerprint.startsWith(SENTRY_PREFIX)) return undefined;
+  if (!target.sentry || !resolveSentry) return "not_configured";
+
+  const holder = `${BUTTON_LOCK_PREFIX}${incident.id}:${randomUUID()}`;
+  const started = clock();
+  const deadline = started + SENTRY_LOCK_WAIT_MS;
+  // 잠금 만료 비교는 지금 시각으로 한다. 기다린 시간만큼 뒤처지면 이미 풀린 잠금을 쥔 것으로 본다.
+  const current = () => new Date(now.getTime() + (clock() - started));
+  // DB 호출 하나가 멈춰도 남은 예산까지만 기다린다(Codex 3차 P2). 작업은 취소되지 않는다.
+  const inBudget = <T>(work: Promise<T>) => withTimeout(work, Math.max(0, deadline - clock()));
+  let acquired = false;
+  try {
+    for (;;) {
+      const attempt = acquireLock(db, COLLECT_LOCK_NAME, holder, current());
+      try {
+        acquired = await inBudget(attempt);
+      } catch (error) {
+        // 늦게라도 잡히면 바로 푼다. 그 전에 함수가 끝나면 TTL(3분) 뒤 풀린다.
+        void attempt.then((late) => (late ? releaseLock(db, COLLECT_LOCK_NAME, holder) : undefined)).catch(() => undefined);
+        throw error;
+      }
+      if (acquired) break;
+      // 다음 시도에도 남은 예산이 있게 한다.
+      if (clock() + SENTRY_LOCK_RETRY_MS >= deadline) return "busy";
+      await sleep(SENTRY_LOCK_RETRY_MS);
+    }
+    // 잠금 쿼리가 늦게 돌아왔으면 Sentry를 부르지 않는다. Slack 결과 전송 몫을 남긴다.
+    if (clock() >= deadline) return "timeout";
+    const latest = await inBudget(getIncident(db, incident.id));
+    if (clock() >= deadline) return "timeout";
+    if (!latest || latest.status !== "resolved" || latest.episode !== episode) return "reopened";
+    return await resolveSentry(incident.fingerprint.slice(SENTRY_PREFIX.length));
+  } catch (error) {
+    const reason = error instanceof SourceError ? error.reason : isTimeoutError(error) ? "timeout" : "unknown";
+    console.error(`[slack/actions] Sentry 해결 못 함: ${reason}`);
+    if (reason === "timeout") return "timeout";
+    return reason === "auth" ? "denied" : "failed";
+  } finally {
+    if (acquired) await releaseButtonLock(db, holder, sleep, releaseTimeoutMs);
+  }
+}
+
+/**
+ * 버튼이 잡은 수집 잠금을 푼다. 자기 잠금만 지운다. 오류면 다시 시도하고, 시간이 넘으면 더 기다리지 않는다
+ * (DELETE는 늦게라도 끝날 수 있다. Slack 결과 전송 몫을 지킨다). 끝내 못 풀면 고정된 문구만 남긴다.
+ */
+async function releaseButtonLock(
+  db: Client,
+  holder: string,
+  sleep: (ms: number) => Promise<void>,
+  timeoutMs: number,
+): Promise<void> {
+  for (let attempt = 1; attempt <= RELEASE_ATTEMPTS; attempt++) {
+    try {
+      await withTimeout(releaseLock(db, COLLECT_LOCK_NAME, holder), timeoutMs);
+      return;
+    } catch (error) {
+      if (isTimeoutError(error)) break;
+      if (attempt < RELEASE_ATTEMPTS) await sleep(RELEASE_RETRY_MS);
+    }
+  }
+  console.error("[slack/actions] 수집 잠금을 풀지 못함: 3분 뒤 저절로 풀리고 그동안 수집은 건너뜀");
+}
+
+export type ActionOptions = {
+  // 해결 버튼으로 닫은 Sentry incident의 issue를 Sentry에서도 해결한다. 없으면 ops-bot 안에서만 닫는다.
+  resolveSentry?: ResolveSentry;
+  // 수집 잠금을 기다리는 대기와 경과 시간을 재는 시계(ms). 테스트가 바꾼다. sleep을 바꾸면 clock도 함께 민다.
+  sleep?: (ms: number) => Promise<void>;
+  clock?: () => number;
+  // 잠금 해제 한 번을 기다리는 시간. 테스트가 줄인다.
+  releaseTimeoutMs?: number;
+};
+
+/**
+ * 버튼 동작을 반영한다. 해결은 ops-bot에서 먼저 닫고, Sentry incident면 Sentry issue도 해결한다
+ * (D20 개정 2026-11-28: 버튼이 ops-bot만 닫아 Sentry에 열린 issue가 남았다). 음소거는 ops-bot 안에서만 한다.
  * 해결은 그 회차 메시지에서만 받는다. 다시 열린 뒤 옛 메시지로 새 회차를 닫지 않게 한다.
  */
 export async function handleAction(
@@ -713,6 +858,7 @@ export async function handleAction(
   targets: readonly Target[],
   interaction: Extract<Interaction, { kind: "action" }>,
   now: Date,
+  options: ActionOptions = {},
 ): Promise<SlackResponse> {
   const incident = await getIncident(db, interaction.incidentId);
   if (!incident) return ephemeral("이 incident를 찾을 수 없습니다. 보관 기간이 지나 지워졌을 수 있습니다.");
@@ -731,8 +877,15 @@ export async function handleAction(
       }
       return ephemeral("이미 해결된 incident입니다.");
     }
-    const updated = (await getIncident(db, incident.id)) ?? incident;
-    return replace(incidentMessage(target, updated, { state: { kind: "resolved", at: now, by }, sites: targets }));
+    // 메시지는 누른 회차로 그린다. 닫은 뒤 바로 읽은 행이 다른 회차면(그사이 다시 열림) 누르기 전 행을 쓴다.
+    // 표시용이라 늦거나 실패하면 누르기 전 행으로 그린다. Sentry 해결과 결과 안내를 막지 않는다(Codex 4차 P2).
+    const closed = await withTimeout(getIncident(db, incident.id), SHOWN_READ_TIMEOUT_MS).catch(() => null);
+    const shown = closed && closed.episode === interaction.episode ? closed : incident;
+    // ops-bot에서 닫힌 뒤에만 부른다. 이미 닫혔거나 옛 회차면 위에서 끝나 Sentry를 건드리지 않는다.
+    const sentry = await resolveInSentry(db, target, incident, interaction.episode, now, options);
+    return replace(
+      incidentMessage(target, shown, { state: { kind: "resolved", at: now, by, sentry }, sites: targets }),
+    );
   }
 
   const until = new Date(

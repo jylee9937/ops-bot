@@ -22,6 +22,16 @@ const CLAIM_TTL_MS = 10 * 60_000;
 const DELIVERY_OVERDUE_MS = 15 * 60_000;
 // collect route의 maxDuration(120초)보다 길고 Cron 주기(5분)보다 짧다. 함수가 죽어 잠금이 남아도 다음 회차는 돈다.
 const LOCK_TTL_MS = 3 * 60_000;
+/** 수집 잠금 이름. 수집(cron·/ops collect)과 해결 버튼의 Sentry 해결이 함께 쓴다. */
+export const COLLECT_LOCK_NAME = "collect";
+/** 해결 버튼이 쥔 수집 잠금의 holder 앞부분. 수집이 쥔 잠금과 구분해 안내한다(수집의 holder는 UUID). */
+export const BUTTON_LOCK_PREFIX = "slack-button:";
+/** 잠금을 쥔 쪽. button이면 수집·알림 전송은 돌지 않고 Sentry 해결만 하고 있다. */
+export type LockHolder = "collect" | "button";
+
+function holderKind(holder: string): LockHolder {
+  return holder.startsWith(BUTTON_LOCK_PREFIX) ? "button" : "collect";
+}
 const RETENTION_MS = 180 * 24 * 60 * 60_000;
 const KST_OFFSET_MS = 9 * 60 * 60_000;
 const MAX_INGEST_ATTEMPTS = 3;
@@ -902,8 +912,10 @@ export type OpsStatus = {
   lastSlack: CollectRun | null;
   // 자동 수집이 heartbeat를 마지막으로 보낸 실행의 시작 시각
   lastHeartbeatAt: string | null;
-  // 잠금이 살아 있으면 다른 실행이 수집 중이다
+  // 잠금이 살아 있으면 다른 실행이 수집 중이다. 해결 버튼이 쥔 잠금은 수집이 아니다.
   collecting: boolean;
+  // 해결 버튼이 Sentry를 해결하느라 잠금을 쥐고 있다. 그동안 수집은 건너뛴다.
+  resolvingInSentry: boolean;
   // 지금 설정된 사이트의 열린 미전송 incident
   pending: number;
   overdue: boolean;
@@ -943,7 +955,7 @@ export async function readOpsStatus(
         sql: `SELECT MAX(started_at) AS at FROM collect_runs WHERE caller = 'cron' AND heartbeat = 'sent'`,
         args: [],
       },
-      { sql: "SELECT 1 FROM locks WHERE name = ? AND expires_at > ?", args: [lockName, now.toISOString()] },
+      { sql: "SELECT holder FROM locks WHERE name = ? AND expires_at > ?", args: [lockName, now.toISOString()] },
       {
         sql: `SELECT COUNT(*) AS n, COALESCE(SUM(pending_since <= ?), 0) AS overdue FROM incidents
               WHERE status = 'open' AND notified_at IS NULL ${scope}`,
@@ -959,11 +971,13 @@ export async function readOpsStatus(
     if (String(row.command) === "eval") commandCalls.eval = Number(row.calls);
   }
   const lastHeartbeat = heartbeat.rows[0]?.at;
+  const held = lock.rows[0] ? holderKind(String(lock.rows[0].holder)) : null;
   return {
     lastCron: runFrom(cron.rows[0]),
     lastSlack: runFrom(slack.rows[0]),
     lastHeartbeatAt: lastHeartbeat == null ? null : String(lastHeartbeat),
-    collecting: lock.rows.length > 0,
+    collecting: held === "collect",
+    resolvingInSentry: held === "button",
     pending: Number(pending.rows[0]?.n ?? 0),
     overdue: Number(pending.rows[0]?.overdue ?? 0) > 0,
     analysisCalls: Number(analysis.rows[0]?.calls ?? 0),
@@ -1071,6 +1085,15 @@ export async function releaseLock(db: Client, name: string, holder: string): Pro
     sql: "DELETE FROM locks WHERE name = ? AND holder = ?",
     args: [name, holder],
   });
+}
+
+/** 살아 있는 잠금을 누가 쥐고 있는지. 없으면 null. */
+export async function lockHolder(db: Client, name: string, now: Date): Promise<LockHolder | null> {
+  const { rows } = await db.execute({
+    sql: "SELECT holder FROM locks WHERE name = ? AND expires_at > ?",
+    args: [name, now.toISOString()],
+  });
+  return rows[0] ? holderKind(String(rows[0].holder)) : null;
 }
 
 /**

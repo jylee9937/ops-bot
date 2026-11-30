@@ -1,8 +1,11 @@
 import type { Client } from "@libsql/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDb } from "./__fixtures__/test-db";
 import {
+  acquireLock,
+  releaseLock,
   claimNotification,
+  lockHolder,
   getIncident,
   ingest,
   listPending,
@@ -30,8 +33,11 @@ import {
   updateResolvedMessages,
   type Send,
   type Update,
+  SENTRY_LOCK_WAIT_MS,
 } from "./report";
 import type { Signal } from "./signal";
+import type { SentryResolveResult } from "./sources/sentry";
+import { SourceError } from "./sources/shared";
 import {
   ephemeral,
   SlackError,
@@ -712,6 +718,514 @@ describe("report", () => {
         text: "설정에 없는 사이트의 incident입니다.",
       });
       expect((await byFingerprint("sentry:1")).status).toBe("open");
+    });
+
+    describe("Sentry issue 해결(D20 개정)", () => {
+      const WITH_SENTRY: Target = { ...TARGET, sentry: { project: "example-prod", environment: "production" } };
+      const stateLine = (response: SlackResponse) => JSON.stringify(replaced(response).blocks.at(-1));
+
+      function recorder(result: () => Promise<SentryResolveResult>) {
+        const calls: string[] = [];
+        const resolveSentry = async (issueId: string) => {
+          calls.push(issueId);
+          return result();
+        };
+        return { calls, resolveSentry };
+      }
+
+      afterEach(() => {
+        vi.restoreAllMocks();
+      });
+
+      it("ops-bot에서 닫은 뒤 Sentry issue도 해결하고 메시지에 적는다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const incident = await byFingerprint("sentry:1");
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(db, [WITH_SENTRY], interaction(incident), at("02:00"), { resolveSentry });
+        expect(calls).toEqual(["1"]);
+        expect(stateLine(response)).toContain(`해결 처리 · 11/07 11:00 · <@${OWNER}> · Sentry도 해결`);
+        expect((await byFingerprint("sentry:1")).status).toBe("resolved");
+      });
+
+      it("Sentry가 issue를 찾지 못하면(404) 확인이 필요하다고 적는다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const { resolveSentry } = recorder(async () => "missing");
+
+        const response = await handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+        });
+        expect(stateLine(response)).toContain("Sentry는 확인 필요(issue를 찾지 못함)");
+      });
+
+      it("[Codex P1] 닫은 뒤 수집이 새 회차로 다시 열면 Sentry를 부르지 않고, 메시지는 누른 회차로 그린다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const incident = await byFingerprint("sentry:1");
+        let raced = false;
+        const racedDb = new Proxy(db, {
+          get(target, property) {
+            if (property === "execute") {
+              return async (...args: Parameters<Client["execute"]>) => {
+                const result = await target.execute(...args);
+                const [statement] = args as unknown as [string | { sql: string }];
+                const sql = typeof statement === "string" ? statement : statement.sql;
+                if (!raced && sql.includes("SET status = 'resolved'")) {
+                  raced = true;
+                  // ops-bot에서 닫은 직후, Sentry를 부르기 전: 수집이 재발을 읽어 2회차를 연다
+                  await ingest(target, WITH_SENTRY, [issue(1, "articles", { kind: "issue.regressed", count: 5, lastSeen: iso("02:01") })], at("02:01"));
+                }
+                return result;
+              };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(racedDb, [WITH_SENTRY], interaction(incident), at("02:00"), { resolveSentry });
+        expect(raced).toBe(true);
+        expect(calls).toEqual([]);
+        expect(stateLine(response)).toContain("Sentry는 그대로(그사이 다시 열림)");
+        // 누른 1회차의 누적(1회)으로 그린다. 2회차(5회)가 옛 메시지에 섞이지 않는다.
+        expect(JSON.stringify(replaced(response).blocks[0])).toContain("누적 1회");
+        expect(await byFingerprint("sentry:1")).toMatchObject({ episode: 2, status: "open" });
+      });
+
+      /** 가짜 시계. sleep과 느린 DB 왕복이 시계를 민다. */
+      function fakeTime() {
+        let now = 0;
+        const sleeps: number[] = [];
+        return {
+          sleeps,
+          clock: () => now,
+          advance: (ms: number) => {
+            now += ms;
+          },
+          sleep: async (ms: number) => {
+            sleeps.push(ms);
+            now += ms;
+          },
+        };
+      }
+
+      /** db.execute를 감싼다. before가 던지면 그 쿼리는 실패한다. */
+      function hooked(before: (sql: string) => void): Client {
+        return new Proxy(db, {
+          get(target, property) {
+            if (property === "execute") {
+              return async (...args: Parameters<Client["execute"]>) => {
+                const [statement] = args as unknown as [string | { sql: string }];
+                before(typeof statement === "string" ? statement : statement.sql);
+                return target.execute(...args);
+              };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }
+      const LOCK_TTL_MS = 3 * 60_000;
+
+      it("수집이 잠금을 쥐고 있으면 풀릴 때까지 기다렸다가 해결하고 잠금을 푼다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        await acquireLock(db, "collect", "cron-run", at("02:00"));
+        const time = fakeTime();
+        const sleep = async (ms: number) => {
+          await time.sleep(ms);
+          if (time.sleeps.length === 3) await releaseLock(db, "collect", "cron-run");
+        };
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep,
+          clock: time.clock,
+        });
+        expect(time.sleeps).toEqual([1_000, 1_000, 1_000]);
+        expect(calls).toEqual(["1"]);
+        expect(stateLine(response)).toContain("Sentry도 해결");
+        // 버튼 처리가 잡은 잠금을 풀어 다음 수집이 돈다
+        expect(await acquireLock(db, "collect", "next-cron", at("02:01"))).toBe(true);
+      });
+
+      it("수집이 잠금을 오래 쥐고 있으면 Sentry는 두고 ops-bot에서만 닫는다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        await acquireLock(db, "collect", "cron-run", at("02:00"));
+        const time = fakeTime();
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep: time.sleep,
+          clock: time.clock,
+        });
+        // 다음 시도에도 예산이 남도록 30초 안에서 그만둔다
+        expect(time.clock()).toBeLessThanOrEqual(SENTRY_LOCK_WAIT_MS);
+        expect(time.clock()).toBeGreaterThanOrEqual(SENTRY_LOCK_WAIT_MS - 1_000);
+        expect(calls).toEqual([]);
+        expect(stateLine(response)).toContain("Sentry는 열린 채(수집 잠금을 기다리다 못 함)");
+        expect((await byFingerprint("sentry:1")).status).toBe("resolved");
+        // 남의 잠금은 풀지 않는다
+        expect(await acquireLock(db, "collect", "other", at("02:01"))).toBe(false);
+      });
+
+      it("[Codex 2차 P2] DB 왕복도 기다린 시간에 세어 30초 근처에서 그만 기다린다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        await acquireLock(db, "collect", "cron-run", at("02:00"));
+        const time = fakeTime();
+        // 잠금 쿼리마다 1초 걸린다. 예전 계산은 sleep만 세어 61초 뒤에야 그만뒀다.
+        const slow = hooked((sql) => {
+          if (sql.includes("INSERT INTO locks")) time.advance(1_000);
+        });
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(slow, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep: time.sleep,
+          clock: time.clock,
+        });
+        expect(stateLine(response)).toContain("Sentry는 열린 채(수집 잠금을 기다리다 못 함)");
+        expect(calls).toEqual([]);
+        expect(time.clock()).toBeLessThanOrEqual(SENTRY_LOCK_WAIT_MS);
+      });
+
+      it("[Codex 2차 P2] 잠금 만료는 기다린 뒤의 지금 시각으로 판단한다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        // 02:00:20에 만료되는 잠금
+        await acquireLock(db, "collect", "cron-run", new Date(at("02:00").getTime() - LOCK_TTL_MS + 20_000));
+        const time = fakeTime();
+        const slow = hooked((sql) => {
+          if (sql.includes("INSERT INTO locks")) time.advance(1_000);
+        });
+        let calledAt = -1;
+        const { calls, resolveSentry } = recorder(async () => {
+          calledAt = time.clock();
+          return "resolved";
+        });
+
+        const response = await handleAction(slow, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep: time.sleep,
+          clock: time.clock,
+        });
+        expect(calls).toEqual(["1"]);
+        expect(stateLine(response)).toContain("Sentry도 해결");
+        // 예전에는 sleep 합계만 더해 실제 41초쯤에야 잡았다
+        expect(calledAt).toBeGreaterThanOrEqual(20_000);
+        expect(calledAt).toBeLessThanOrEqual(22_000);
+      });
+
+      it("[Codex 2차 P2] 잠금을 잡다 DB 오류가 나도 ops-bot에서는 닫고 Sentry는 확인이 필요하다고 적는다", async () => {
+        const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const deletes: string[] = [];
+        const broken = hooked((sql) => {
+          if (sql.includes("INSERT INTO locks")) throw new Error("libsql://secret-host 연결 끊김");
+          if (sql.includes("DELETE FROM locks")) deletes.push(sql);
+        });
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(broken, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+        });
+        expect(response.replace_original).toBe(true);
+        expect(stateLine(response)).toContain("Sentry는 확인 필요(해결 요청 실패)");
+        expect(calls).toEqual([]);
+        expect((await byFingerprint("sentry:1")).status).toBe("resolved");
+        // 잡지 못한 잠금은 풀지 않는다
+        expect(deletes).toEqual([]);
+        expect(log).toHaveBeenCalledWith("[slack/actions] Sentry 해결 못 함: unknown");
+        expect(JSON.stringify(log.mock.calls)).not.toContain("secret-host");
+      });
+
+      it("[Codex 3차 P2] 잠금 쿼리가 늦게 성공해 예산을 넘겼으면 Sentry를 부르지 않고 잠금을 푼다", async () => {
+        vi.spyOn(console, "error").mockImplementation(() => undefined);
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const time = fakeTime();
+        // 잠금 쿼리 한 번이 65초 걸려 돌아온다
+        const slow = hooked((sql) => {
+          if (sql.includes("INSERT INTO locks")) time.advance(65_000);
+        });
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(slow, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep: time.sleep,
+          clock: time.clock,
+        });
+        expect(calls).toEqual([]);
+        expect(stateLine(response)).toContain("Sentry는 열린 채(시간 초과)");
+        expect((await byFingerprint("sentry:1")).status).toBe("resolved");
+        expect(await lockHolder(db, "collect", at("02:01"))).toBeNull();
+      });
+
+      it("[Codex 3차 P2] 잠금 쿼리가 멈추면 남은 예산까지만 기다리고, 늦게 잡힌 잠금은 푼다", async () => {
+        const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        await acquireLock(db, "collect", "cron-run", at("02:00"));
+        const time = fakeTime();
+        let inserts = 0;
+        let unblock: () => void = () => undefined;
+        let late: Promise<unknown> = Promise.resolve();
+        // 두 번째 잠금 쿼리는 unblock 전까지 돌아오지 않는다
+        const stalled = new Proxy(db, {
+          get(target, property) {
+            if (property === "execute") {
+              return (...args: Parameters<Client["execute"]>) => {
+                const [statement] = args as unknown as [string | { sql: string }];
+                const sql = typeof statement === "string" ? statement : statement.sql;
+                if (sql.includes("INSERT INTO locks") && ++inserts === 2) {
+                  late = new Promise<void>((resolve) => {
+                    unblock = resolve;
+                  }).then(() => target.execute(...args));
+                  return late;
+                }
+                return target.execute(...args);
+              };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(stalled, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          // 한 번 기다리면 예산이 50ms만 남는다
+          sleep: async (ms) => time.advance(ms + SENTRY_LOCK_WAIT_MS - 1_050),
+          clock: time.clock,
+        });
+        expect(calls).toEqual([]);
+        expect(stateLine(response)).toContain("Sentry는 열린 채(시간 초과)");
+        expect(log).toHaveBeenCalledWith("[slack/actions] Sentry 해결 못 함: timeout");
+
+        // 막혔던 쿼리가 뒤늦게 잠금을 잡으면 바로 푼다
+        await releaseLock(db, "collect", "cron-run");
+        unblock();
+        await late;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(await lockHolder(db, "collect", at("02:01"))).toBeNull();
+      });
+
+      it("[Codex 3차 P2] 잠금 해제가 시간을 넘기면 다시 기다리지 않고 결과를 보낸다", async () => {
+        const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        let deletes = 0;
+        const hanging = new Proxy(db, {
+          get(target, property) {
+            if (property === "execute") {
+              return (...args: Parameters<Client["execute"]>) => {
+                const [statement] = args as unknown as [string | { sql: string }];
+                const sql = typeof statement === "string" ? statement : statement.sql;
+                if (sql.includes("DELETE FROM locks")) {
+                  deletes++;
+                  return new Promise(() => undefined);
+                }
+                return target.execute(...args);
+              };
+            }
+            const value = Reflect.get(target, property, target);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const { resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(hanging, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep: async () => {},
+          releaseTimeoutMs: 10,
+        });
+        expect(stateLine(response)).toContain("Sentry도 해결");
+        expect(deletes).toBe(1);
+        expect(log).toHaveBeenCalledWith("[slack/actions] 수집 잠금을 풀지 못함: 3분 뒤 저절로 풀리고 그동안 수집은 건너뜀");
+      });
+
+      it("[Codex 4차 P2] 닫은 뒤 메시지용 다시 읽기가 실패해도 Sentry를 해결하고 누르기 전 행으로 그린다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        let reads = 0;
+        // 1: 누른 incident 읽기, 2: 닫은 뒤 메시지용 다시 읽기(실패), 3: 잠금 안에서 다시 읽기
+        const flaky = hooked((sql) => {
+          if (sql.startsWith("SELECT * FROM incidents WHERE id = ?") && ++reads === 2) throw new Error("일시 오류");
+        });
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(flaky, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+        });
+        expect(reads).toBe(3);
+        expect(calls).toEqual(["1"]);
+        expect(response.replace_original).toBe(true);
+        expect(stateLine(response)).toContain("Sentry도 해결");
+        expect((await byFingerprint("sentry:1")).status).toBe("resolved");
+      });
+
+      it("[Codex 4차 P3] 잠금 안에서 다시 읽은 뒤 예산을 넘겼으면 Sentry를 부르지 않는다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const time = fakeTime();
+        let reads = 0;
+        // 잠금 안의 다시 읽기(세 번째)가 끝나는 순간 65초가 지나 있다
+        const slow = hooked((sql) => {
+          if (sql.startsWith("SELECT * FROM incidents WHERE id = ?") && ++reads === 3) time.advance(65_000);
+        });
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(slow, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep: time.sleep,
+          clock: time.clock,
+        });
+        expect(reads).toBe(3);
+        expect(calls).toEqual([]);
+        expect(stateLine(response)).toContain("Sentry는 열린 채(시간 초과)");
+        expect(await lockHolder(db, "collect", at("02:01"))).toBeNull();
+      });
+
+      it("Sentry가 실패해도 잡은 잠금은 푼다", async () => {
+        vi.spyOn(console, "error").mockImplementation(() => undefined);
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const { resolveSentry } = recorder(async () => {
+          throw new SourceError("sentry", "network");
+        });
+
+        await handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), { resolveSentry });
+        expect(await acquireLock(db, "collect", "next-cron", at("02:00"))).toBe(true);
+      });
+
+      it("[Codex 2차 P3] 잠금 해제가 한 번 실패하면 다시 시도해 푼다", async () => {
+        const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        let failures = 1;
+        const flaky = hooked((sql) => {
+          if (sql.includes("DELETE FROM locks") && failures-- > 0) throw new Error("일시 오류");
+        });
+        const { resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(flaky, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep: async () => {},
+        });
+        expect(stateLine(response)).toContain("Sentry도 해결");
+        expect(await acquireLock(db, "collect", "next-cron", at("02:00"))).toBe(true);
+        expect(log).not.toHaveBeenCalled();
+      });
+
+      it("[Codex 2차 P3] 잠금을 끝내 못 풀면 고정된 문구를 남긴다", async () => {
+        const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const stuck = hooked((sql) => {
+          if (sql.includes("DELETE FROM locks")) throw new Error("libsql://secret-host 잠김");
+        });
+        const { resolveSentry } = recorder(async () => "resolved");
+
+        const response = await handleAction(stuck, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+          sleep: async () => {},
+        });
+        expect(stateLine(response)).toContain("Sentry도 해결");
+        expect(log).toHaveBeenCalledWith("[slack/actions] 수집 잠금을 풀지 못함: 3분 뒤 저절로 풀리고 그동안 수집은 건너뜀");
+        expect(JSON.stringify(log.mock.calls)).not.toContain("secret-host");
+        // TTL이 지나면 다음 수집이 잡는다
+        expect(await acquireLock(db, "collect", "next-cron", at("02:04"))).toBe(true);
+      });
+
+      it("[Codex 2차] Sentry를 해결하는 동안 수집은 건너뛰고 버튼이 쥐었다고 알린다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        let finish: (value: SentryResolveResult) => void = () => undefined;
+        let started: () => void = () => undefined;
+        const inFlight = new Promise<void>((resolve) => {
+          started = resolve;
+        });
+        const resolveSentry = () =>
+          new Promise<SentryResolveResult>((resolve) => {
+            finish = resolve;
+            started();
+          });
+
+        const pressed = handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+        });
+        await inFlight;
+        // PUT이 도는 동안: 수집은 잠금을 못 잡고, 쥔 쪽은 버튼이다
+        expect(await acquireLock(db, "collect", "cron-run", at("02:01"))).toBe(false);
+        expect(await lockHolder(db, "collect", at("02:01"))).toBe("button");
+        finish("resolved");
+        expect(stateLine(await pressed)).toContain("Sentry도 해결");
+        expect(await lockHolder(db, "collect", at("02:01"))).toBeNull();
+      });
+
+      it.each([
+        ["권한 없음(403)", new SourceError("sentry", "auth", 403), "auth", "Sentry는 열린 채(토큰 권한 없음)"],
+        ["Sentry 장애", new SourceError("sentry", "server", 502), "server", "Sentry는 확인 필요(해결 요청 실패)"],
+        ["예상 못 한 오류", new Error("token=sentry-secret"), "unknown", "Sentry는 확인 필요(해결 요청 실패)"],
+      ])("%s면 ops-bot에서는 닫고 Sentry 상태를 적는다", async (_name, error, reason, line) => {
+        const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const { calls, resolveSentry } = recorder(async () => {
+          throw error;
+        });
+
+        const response = await handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+        });
+        expect(calls).toEqual(["1"]);
+        expect(stateLine(response)).toContain(line);
+        expect((await byFingerprint("sentry:1")).status).toBe("resolved");
+        // 이유만 남긴다. 오류 메시지(토큰이 섞일 수 있음)는 남기지 않는다.
+        expect(log).toHaveBeenCalledWith(`[slack/actions] Sentry 해결 못 함: ${reason}`);
+        expect(JSON.stringify(log.mock.calls)).not.toContain("sentry-secret");
+      });
+
+      it("이미 해결됐거나 옛 회차 메시지면 Sentry를 부르지 않는다", async () => {
+        await ingest(db, WITH_SENTRY, [issue(1)], at("01:00"));
+        const old = await byFingerprint("sentry:1");
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+        await handleAction(db, [WITH_SENTRY], interaction(old), at("01:10"), { resolveSentry });
+        expect(calls).toHaveLength(1);
+
+        expect(await handleAction(db, [WITH_SENTRY], interaction(old), at("01:11"), { resolveSentry })).toEqual(
+          ephemeral("이미 해결된 incident입니다."),
+        );
+        await ingest(db, WITH_SENTRY, [issue(1, "articles", { kind: "issue.regressed", count: 2, lastSeen: iso("01:20") })], at("01:20"));
+        const response = await handleAction(db, [WITH_SENTRY], interaction(old), at("01:21"), { resolveSentry });
+        expect(response.text).toContain("1회차 알림");
+        expect(calls).toHaveLength(1);
+      });
+
+      it("음소거와 외부 감시 incident는 Sentry를 부르지 않는다", async () => {
+        await ingest(
+          db,
+          WITH_SENTRY,
+          [issue(1), issue(2, "articles", { source: "uptimerobot", kind: "uptime.down", fingerprint: "uptime:2", sourceId: "2" })],
+          at("01:00"),
+        );
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        await handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("sentry:1"), "mute_1h"), at("01:01"), {
+          resolveSentry,
+        });
+        const response = await handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("uptime:2")), at("01:02"), {
+          resolveSentry,
+        });
+        expect(calls).toEqual([]);
+        expect(stateLine(response)).not.toContain("Sentry");
+        expect((await byFingerprint("uptime:2")).status).toBe("resolved");
+      });
+
+      it("Sentry 설정이 없으면 부르지 않고 열린 채라고 적는다", async () => {
+        await ingest(db, TARGET, [issue(1)], at("01:00"));
+        const { calls, resolveSentry } = recorder(async () => "resolved");
+
+        const noTargetSentry = await handleAction(db, [TARGET], interaction(await byFingerprint("sentry:1")), at("02:00"), {
+          resolveSentry,
+        });
+        expect(calls).toEqual([]);
+        expect(stateLine(noTargetSentry)).toContain("Sentry는 열린 채(설정 없음)");
+
+        await ingest(db, WITH_SENTRY, [issue(3)], at("01:00"));
+        const noResolver = await handleAction(db, [WITH_SENTRY], interaction(await byFingerprint("sentry:3")), at("02:00"));
+        expect(stateLine(noResolver)).toContain("Sentry는 열린 채(설정 없음)");
+      });
     });
   });
 
