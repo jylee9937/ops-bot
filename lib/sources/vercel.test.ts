@@ -91,6 +91,8 @@ describe("collectVercel 정규화", () => {
         state: "READY",
         createdAt: new Date(1793840000000).toISOString(),
         readyAt: new Date(1793840100000).toISOString(),
+        title: "fix: 문의 폼 수정 [이메일] [전화번호]",
+        link: "https://vercel.com/example/example/ready",
       },
       {
         target: "site-a",
@@ -99,6 +101,8 @@ describe("collectVercel 정규화", () => {
         state: "ERROR",
         createdAt: new Date(1793839000000).toISOString(),
         readyAt: new Date(1793839200000).toISOString(),
+        title: "feat: 결제 화면",
+        link: "https://vercel.com/example/example/failed",
       },
       {
         target: "site-a",
@@ -107,6 +111,8 @@ describe("collectVercel 정규화", () => {
         state: "ERROR",
         createdAt: new Date(1793838000000).toISOString(),
         readyAt: null,
+        title: null,
+        link: null,
       },
       {
         target: "site-a",
@@ -115,6 +121,8 @@ describe("collectVercel 정규화", () => {
         state: "BUILDING",
         createdAt: new Date(1793837000000).toISOString(),
         readyAt: null,
+        title: null,
+        link: "https://vercel.com/example/example/building",
       },
     ]);
   });
@@ -159,7 +167,7 @@ describe("collectVercel 정규화", () => {
     expect(skipped).toBe(2);
   });
 
-  it("커밋 메시지·오류 메시지·작성자를 남기지 않는다", async () => {
+  it("커밋 메시지는 첫 줄만 가려서 남기고, 본문·오류 메시지·작성자는 남기지 않는다(D23)", async () => {
     const text = JSON.stringify(await collect([jsonResponse(deployments)]).result);
     for (const raw of ["kim@example.com", "홍길동", "010-1234-5678", "빌드 실패"]) {
       expect(text).not.toContain(raw);

@@ -133,6 +133,26 @@ const MIGRATIONS: readonly { version: number; statements: readonly string[] }[] 
           WHERE resolve_notice IS NOT NULL`,
       ],
     },
+    {
+      version: 7,
+      statements: [
+        // 커밋 메시지 첫 줄(입구에서 마스킹)과 배포 상세 주소. 배포 성공 알림에 쓴다(D23).
+        `ALTER TABLE deploys ADD COLUMN title TEXT`,
+        `ALTER TABLE deploys ADD COLUMN link TEXT`,
+        // 이 버전 뒤에 처음 본 배포만 1이다. 적용 전부터 있던 배포는 0이라 알리지 않는다.
+        `ALTER TABLE deploys ADD COLUMN announce INTEGER NOT NULL DEFAULT 0`,
+        // 알렸거나 알리지 않기로 하고 끝낸 시각.
+        `ALTER TABLE deploys ADD COLUMN announced_at TEXT`,
+        `CREATE INDEX deploys_announce ON deploys (target, created_at)
+          WHERE announce = 1 AND announced_at IS NULL`,
+        // 아침 정리를 보낸 날(KST). 같은 날을 두 번 보내지 않는다(D24).
+        `CREATE TABLE digests (
+          day TEXT PRIMARY KEY,
+          claimed_at TEXT NOT NULL,
+          sent_at TEXT
+        )`,
+      ],
+    },
   ];
 
 export function createDb(

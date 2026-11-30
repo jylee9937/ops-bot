@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   maskException,
   maskFrame,
+  maskCommitTitle,
   maskLogMessage,
   maskRoute,
   tagOf,
@@ -59,6 +60,32 @@ describe("maskLogMessage", () => {
     maskLogMessage("a.".repeat(1_000_000));
     maskLogMessage("1-".repeat(1_000_000));
     expect(performance.now() - started).toBeLessThan(1_000);
+  });
+});
+
+describe("maskCommitTitle", () => {
+  it.each([
+    ["콜론 뒤도 남긴다", "feat: Slack 해결 버튼 추가", "feat: Slack 해결 버튼 추가"],
+    ["첫 줄만 읽는다", "fix: 저장 오류\n\n본문에 kim@example.com", "fix: 저장 오류"],
+    ["이메일·전화번호를 숨긴다", "fix: kim@example.com 010-1234-5678 문의", "fix: [이메일] [전화번호] 문의"],
+    ["주소는 통째로 숨긴다", "docs: https://example.com/a?token=abc 참고", "docs: [주소] 참고"],
+    ["토큰처럼 보이는 값을 숨긴다", "chore: key abcdefghij0123456789abcdefghij0123 교체", "chore: key [숨김] 교체"],
+    ["보이지 않는 문자를 지운다", "fix:\u200b 버튼", "fix: 버튼"],
+  ])("%s", (_name, raw, expected) => {
+    expect(maskCommitTitle(raw)).toBe(expected);
+  });
+
+  it("남는 글이 없으면 null이다", () => {
+    expect(maskCommitTitle("")).toBeNull();
+    expect(maskCommitTitle(" \u200b \n")).toBeNull();
+  });
+
+  it("200자로 자른다", () => {
+    expect(maskCommitTitle(`feat: ${"가".repeat(300)}`)?.length).toBe(200);
+  });
+
+  it("한계: 사람 이름은 가리지 못한다(D23, 이주영이 커밋 제목을 넣기로 결정)", () => {
+    expect(maskCommitTitle("fix: 홍길동 님 문의 수정")).toBe("fix: 홍길동 님 문의 수정");
   });
 });
 

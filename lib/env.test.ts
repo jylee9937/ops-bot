@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EnvError, loadCollectEnv, loadSentryConfig } from "./env";
+import { EnvError, loadCollectEnv, loadDigestChannel, loadSentryConfig } from "./env";
 
 const TARGETS = [
   {
@@ -160,5 +160,20 @@ describe("loadSentryConfig", () => {
 
   it("다른 변수가 틀려도 Sentry 설정은 읽는다", () => {
     expect(loadSentryConfig({ ...env(), VERCEL_TEAM_ID: "wrong" })).toMatchObject({ org: "example-org" });
+  });
+});
+
+describe("loadDigestChannel", () => {
+  it("없으면 null, 채널 이름이나 id면 그대로 돌려준다", () => {
+    expect(loadDigestChannel({})).toBeNull();
+    expect(loadDigestChannel({ SLACK_DIGEST_CHANNEL: "" })).toBeNull();
+    expect(loadDigestChannel({ SLACK_DIGEST_CHANNEL: "#ops-digest" })).toBe("#ops-digest");
+    expect(loadDigestChannel({ SLACK_DIGEST_CHANNEL: "C0ABCDEF12" })).toBe("C0ABCDEF12");
+  });
+
+  it("형식이 틀리면 이름만 담아 던지고, collect 검사에는 영향이 없다", () => {
+    expect(() => loadDigestChannel({ SLACK_DIGEST_CHANNEL: "ops digest" })).toThrow(EnvError);
+    expect(() => loadDigestChannel({ SLACK_DIGEST_CHANNEL: "ops-digest" })).toThrow("SLACK_DIGEST_CHANNEL");
+    expect(() => loadCollectEnv(env({ SLACK_DIGEST_CHANNEL: "ops digest" }))).not.toThrow();
   });
 });

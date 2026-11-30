@@ -140,6 +140,7 @@ const STEP_NAMES: Record<StepResult["step"], string> = {
   "sentry-status": "Sentry 해결 확인",
   uptime: "외부 감시",
   slack: "Slack 전송",
+  "deploy-notice": "배포 알림",
   "slack-update": "Slack 메시지 고침",
 };
 
@@ -164,7 +165,7 @@ export function collectReport(result: CollectResult, targets: readonly Target[])
       ? [`• 실패 단계: ${failed.map((s) => `${nameOf(s.target)} ${STEP_NAMES[s.step]}(${s.reason ?? "?"})`).join(", ")}`]
       : []),
     `• incident: 새로 ${i.created} · 갱신 ${i.updated} · 재개방 ${i.reopened} · 등급 상승 ${i.escalated} · 해결 ${i.resolved} · 무시 ${i.ignored}`,
-    `• 알림: 상세 ${d.detailed} · 묶음 ${d.bundled} · 건너뜀 ${d.skipped} · Claude 요약 ${d.analyzed}(실패 ${d.analysisFailed}) · 자동 해결로 고친 메시지 ${d.updated}`,
+    `• 알림: 상세 ${d.detailed} · 묶음 ${d.bundled} · 건너뜀 ${d.skipped} · Claude 요약 ${d.analyzed}(실패 ${d.analysisFailed}) · 자동 해결로 고친 메시지 ${d.updated} · 배포 알림 ${d.deploys}`,
   ].join("\n");
 }
 

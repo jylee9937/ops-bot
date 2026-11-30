@@ -17,7 +17,7 @@
       "meta": {
         "githubCommitSha": "0123456789abcdef0123456789abcdef01234567",
         "githubCommitRef": "main",
-        "githubCommitMessage": "홍길동 문의 수정 kim@example.com"
+        "githubCommitMessage": "fix: 문의 폼 수정 kim@example.com 010-1234-5678\n\n홍길동 님 요청"
       }
     },
     {
@@ -36,7 +36,7 @@
       "errorMessage": "홍길동 kim@example.com 010-1234-5678 빌드 실패",
       "inspectorUrl": "https://vercel.com/example/example/failed",
       "creator": { "uid": "user1", "email": "kim@example.com" },
-      "meta": { "githubCommitSha": "abcdef0", "githubCommitMessage": "홍길동 문의 수정" }
+      "meta": { "githubCommitSha": "abcdef0", "githubCommitMessage": "feat: 결제 화면" }
     },
     {
       "id": "dpl_other_shape",

@@ -187,12 +187,23 @@ describe("runCollect", () => {
       { target: "site-a", step: "sentry", ok: true, received: 1, skipped: 0 },
       { target: "site-a", step: "sentry-status", ok: true },
       { target: "site-a", step: "slack", ok: true },
+      { target: "site-a", step: "deploy-notice", ok: true },
       { target: "site-a", step: "slack-update", ok: true },
     ]);
     expect(result.ingested.created).toBe(2);
-    expect(result.delivered).toEqual({ detailed: 2, bundled: 0, skipped: 0, analyzed: 0, analysisFailed: 0, updated: 0 });
-    expect(w.slack.map((m) => m.channel)).toEqual(["#ops-a", "#ops-a"]);
+    expect(result.delivered).toEqual({
+      detailed: 2,
+      bundled: 0,
+      skipped: 0,
+      analyzed: 0,
+      analysisFailed: 0,
+      updated: 0,
+      deploys: 1,
+    });
+    // 장애 알림을 먼저 보내고 배포 성공 한 줄(D23)은 뒤에 보낸다.
+    expect(w.slack.map((m) => m.channel)).toEqual(["#ops-a", "#ops-a", "#ops-a"]);
     expect(w.slack[0].text).toContain("[P1][사이트 A] 배포 실패 (BUILD_FAILED)");
+    expect(w.slack[2].text).toContain("[배포][사이트 A] 완료");
     expect(result.heartbeat).toBe("sent");
     expect(await getCursor(db, "site-a", "sentry")).toBe(at("01:00").toISOString());
     expect(await getCursor(db, "site-a", "vercel")).toBe(at("01:00").toISOString());
@@ -216,8 +227,9 @@ describe("runCollect", () => {
     w.state.sentryIssues = [sentryIssue("101")];
 
     await runCollect(deps("01:00"));
-    expect(w.slack).toHaveLength(1);
+    expect(w.slack).toHaveLength(2);
     expect(w.slack[0].body).toContain("배포 직후: 11/09 09:55에 공개된 배포 abcdef0");
+    expect(w.slack[1].text).toContain("[배포][사이트 A] 완료 · 11/09 09:55");
   });
 
   it("같은 실행을 두 번 해도 알림은 한 번만 나간다", async () => {
@@ -243,6 +255,7 @@ describe("runCollect", () => {
       { target: "site-a", step: "vercel", ok: true, received: 1, skipped: 0 },
       { target: "site-a", step: "sentry", ok: false, reason: "server" },
       { target: "site-a", step: "slack", ok: true },
+      { target: "site-a", step: "deploy-notice", ok: true },
       { target: "site-a", step: "slack-update", ok: true },
     ]);
     // 수집이 실패했으니 Sentry 해결 확인도 하지 않는다
@@ -518,7 +531,7 @@ describe("runCollect", () => {
     w.state.deployments = [deployment("dpl_9", "ERROR")];
     const result = await runCollect(deps("01:00", { targets: [NO_SENTRY], sentry: null }));
 
-    expect(result.steps.map((s) => s.step)).toEqual(["vercel", "slack", "slack-update"]);
+    expect(result.steps.map((s) => s.step)).toEqual(["vercel", "slack", "deploy-notice", "slack-update"]);
     expect(w.calls.filter((c) => c.startsWith("sentry"))).toEqual([]);
     expect(w.slack.map((m) => m.channel)).toEqual(["#ops-b"]);
     expect(result.heartbeat).toBe("sent");
@@ -549,7 +562,9 @@ describe("runCollect", () => {
       });
 
     const result = await runCollect(deps("01:00", { fetchImpl: slow, budgetMs: 20 }));
-    expect(result.steps.filter((s) => !s.step.startsWith("slack")).every((s) => !s.ok)).toBe(true);
+    // Slack 단계(배포 알림 포함)는 보낼 것이 없으면 성공이다. 수집 단계만 본다.
+    const sending = ["slack", "deploy-notice", "slack-update"];
+    expect(result.steps.filter((s) => !sending.includes(s.step)).every((s) => !s.ok)).toBe(true);
     expect(result.steps[0].reason).toBe("network");
     expect(result.heartbeat).toBe("skipped");
     expect(await acquireLock(db, "collect", "other-run", at("01:00"))).toBe(true);
@@ -583,8 +598,8 @@ describe("runCollect", () => {
           startedAt: at("01:00").toISOString(),
           finishedAt: expect.not.stringMatching(/^2026-11-09T01:00:00\.000Z$/),
           status: "done",
-          stepsOk: 4,
-          stepsTotal: 5,
+          stepsOk: 5,
+          stepsTotal: 6,
           heartbeat: "skipped",
         },
       ]);
@@ -608,7 +623,7 @@ describe("runCollect", () => {
         runCollect(deps("01:00", { db: failingDb(db, "batch", "DELETE FROM incidents") })),
       ).rejects.toThrow("db down");
 
-      expect(await runs()).toMatchObject([{ caller: "cron", status: "failed", stepsTotal: 5 }]);
+      expect(await runs()).toMatchObject([{ caller: "cron", status: "failed", stepsTotal: 6 }]);
       expect(await acquireLock(db, "collect", "other-run", at("01:00"))).toBe(true);
     });
 
