@@ -29,7 +29,7 @@ describe("migrate", () => {
   });
 
   it("빈 DB에 핵심 표를 만들고, 다시 실행해도 아무것도 하지 않는다", async () => {
-    expect(await migrate(db)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(await migrate(db)).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(await migrate(db)).toEqual([]);
 
     const { rows } = await db.execute(
@@ -42,12 +42,25 @@ describe("migrate", () => {
         "command_usage",
         "cursors",
         "deploys",
+        "digests",
         "incidents",
         "locks",
         "mutes",
         "slack_requests",
       ]),
     );
+  });
+
+  it("v7: 적용 전부터 있던 배포는 배포 성공 알림 대상이 아니다(D23)", async () => {
+    await migrate(db, 6);
+    await db.execute({
+      sql: `INSERT INTO deploys (deployment_id, target, sha, state, created_at, ready_at, updated_at)
+            VALUES ('dpl_old', 'site-a', NULL, 'READY', ?, ?, ?)`,
+      args: [NOW, NOW, NOW],
+    });
+    expect(await migrate(db)).toEqual([7]);
+    const { rows } = await db.execute("SELECT announce, announced_at, title, link FROM deploys");
+    expect(rows[0]).toMatchObject({ announce: 0, announced_at: null, title: null, link: null });
   });
 
   it("v1 시절 열린 미전송 incident에 대기 시작 시각을 채운다", async () => {
@@ -59,7 +72,7 @@ describe("migrate", () => {
       args: [NOW, NOW, NOW],
     });
 
-    expect(await migrate(db)).toEqual([2, 3, 4, 5, 6]);
+    expect(await migrate(db)).toEqual([2, 3, 4, 5, 6, 7]);
 
     const { rows } = await db.execute(
       "SELECT fingerprint, pending_since, version FROM incidents ORDER BY fingerprint",

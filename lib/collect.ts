@@ -30,7 +30,7 @@ import {
   type ResolveNotice,
   type RunCaller,
 } from "./incidents";
-import { deliverPending, updateResolvedMessages } from "./report";
+import { deliverDeployNotices, deliverPending, updateResolvedMessages } from "./report";
 import { postMessage, SlackError, updateMessage } from "./slack";
 import {
   collectSentry,
@@ -67,9 +67,16 @@ const RECORD_TIMEOUT_MS = 5_000;
 // 잠금에 막혔을 때 쥔 쪽을 읽는 시간. 안내 문구용이라 짧게 둔다.
 const HOLDER_READ_TIMEOUT_MS = 2_000;
 
-export type Step = "vercel" | "sentry" | "sentry-status" | "uptime" | "slack" | "slack-update";
+export type Step =
+  | "vercel"
+  | "sentry"
+  | "sentry-status"
+  | "uptime"
+  | "slack"
+  | "deploy-notice"
+  | "slack-update";
 // Slack 단계. 실패해도 바로 heartbeat를 막지 않는다(못 보낸 알림이 15분 넘게 쌓이면 막는다).
-const SLACK_STEPS: readonly Step[] = ["slack", "slack-update"];
+const SLACK_STEPS: readonly Step[] = ["slack", "deploy-notice", "slack-update"];
 // Sentry에서 닫힌 상태와 Slack 메시지에 적을 이유. 그 밖의 상태는 닫지 않는다.
 const SENTRY_CLOSED: Partial<Record<SentryIssueStatus, ResolveNotice>> = {
   resolved: "sentry_resolved",
@@ -97,7 +104,7 @@ export type CollectResult = {
   lockedBy?: LockHolder;
   steps: StepResult[];
   ingested: IngestSummary;
-  // updated: 자동으로 닫혀 고친 메시지 수
+  // updated: 자동으로 닫혀 고친 메시지 수, deploys: 보낸 배포 성공 알림 수
   delivered: {
     detailed: number;
     bundled: number;
@@ -105,6 +112,7 @@ export type CollectResult = {
     analyzed: number;
     analysisFailed: number;
     updated: number;
+    deploys: number;
   };
   heartbeat: "sent" | "skipped" | "failed" | "disabled";
 };
@@ -151,7 +159,7 @@ export function rotate<T>(items: readonly T[], now: Date, limit: number): T[] {
 
 /**
  * 5분마다 한 번: 잠금 → 사이트마다 Vercel 배포 기록·배포 실패 → Sentry issue → Sentry 해결 확인
- * → Slack 전송 → 자동으로 닫힌 알림 메시지 고치기 → 보관 기간 정리 → heartbeat → 잠금 해제.
+ * → Slack 전송 → 배포 성공 알림 → 자동으로 닫힌 알림 메시지 고치기 → 보관 기간 정리 → heartbeat → 잠금 해제.
  * 출처 하나가 실패해도 나머지는 계속한다. 실패한 출처는 커서를 옮기지 않아 다음 실행이 다시 읽는다.
  * heartbeat는 모든 수집 단계가 성공하고 15분 넘게 못 보낸 알림이 없을 때만 보낸다(D21).
  * 끝나면(잠금에 막혀도) 실행 결과 한 줄을 남긴다. 잠금을 먼저 풀고 남기며, 기록이 실패하거나
@@ -169,7 +177,7 @@ export async function runCollect(deps: CollectDeps): Promise<CollectResult> {
     status: "done",
     steps: [],
     ingested: emptySummary(),
-    delivered: { detailed: 0, bundled: 0, skipped: 0, analyzed: 0, analysisFailed: 0, updated: 0 },
+    delivered: { detailed: 0, bundled: 0, skipped: 0, analyzed: 0, analysisFailed: 0, updated: 0, deploys: 0 },
     heartbeat: "skipped",
   };
 
@@ -353,6 +361,22 @@ export async function runCollect(deps: CollectDeps): Promise<CollectResult> {
           console.error(`[collect] ${target.id} 요약 없이 보냄: ${countReasons(delivery.analysisFailures)}`);
         }
         if (delivery.error) throw delivery.error;
+      });
+    }
+
+    // 배포 성공 한 줄 알림(D23). 장애 알림을 모든 사이트에 먼저 보낸 뒤에 한다.
+    // 채널이 사이트마다 달라 한 사이트의 실패가 다른 사이트를 막지 않는다. 못 보낸 것은 다음 실행이 보낸다.
+    for (const target of targets) {
+      await run(target, "deploy-notice", async () => {
+        const notices = await deliverDeployNotices(
+          db,
+          target,
+          now,
+          (message) => postMessage(message, slack.token, { fetchImpl: deps.fetchImpl }),
+          { sleep: deps.sleep, shouldStop },
+        );
+        result.delivered.deploys += notices.sent;
+        if (notices.error) throw notices.error;
       });
     }
 

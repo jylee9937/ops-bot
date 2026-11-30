@@ -41,6 +41,10 @@ export type Deploy = {
   createdAt: string;
   // READY가 된 시각. ERROR면 실패한 시각이다.
   readyAt: string | null;
+  // 커밋 메시지 첫 줄(입구에서 마스킹). 배포 성공 알림에만 쓴다(D23).
+  title?: MaskedText | null;
+  // 배포 상세 주소(Vercel inspector, https만).
+  link?: string | null;
 };
 
 export type SourceResult = {

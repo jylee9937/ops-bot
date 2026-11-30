@@ -95,3 +95,17 @@ export function loadCollectEnv(env: Record<string, string | undefined>): Collect
     uptimeRobot: data.UPTIMEROBOT_API_KEY ? { apiKey: data.UPTIMEROBOT_API_KEY } : null,
   };
 }
+
+// 채널 이름(#ops-digest) 또는 채널 id(C…).
+const DIGEST_CHANNEL = /^(?:#[^\s]{1,80}|C[A-Z0-9]{8,20})$/;
+
+/**
+ * 아침 정리를 보낼 채널(D24). 없으면 null(보내지 않음), 형식이 틀리면 그 이름을 담아 던진다.
+ * collect의 검사에는 넣지 않는다. 이 값이 틀려도 5분 수집은 계속 돈다.
+ */
+export function loadDigestChannel(env: Record<string, string | undefined>): string | null {
+  const value = optional(env.SLACK_DIGEST_CHANNEL);
+  if (value === undefined) return null;
+  if (!DIGEST_CHANNEL.test(value)) throw new EnvError(["SLACK_DIGEST_CHANNEL"]);
+  return value;
+}

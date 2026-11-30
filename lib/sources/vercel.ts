@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { maskLogMessage } from "../mask";
+import { maskCommitTitle, maskLogMessage } from "../mask";
 import type { Deploy, Signal, SourceResult } from "../signal";
 import type { Target } from "../targets";
 import {
@@ -25,7 +25,7 @@ const DEPLOY_LOOKBACK_MS = 60 * 60_000;
 const SHA = /^[0-9a-f]{7,40}$/i;
 const ERROR_CODE = /^[A-Z0-9_]{1,60}$/;
 
-// 커밋 메시지·errorMessage·작성자는 자유 텍스트라 읽지 않는다.
+// errorMessage·작성자는 자유 텍스트라 읽지 않는다. 커밋 메시지는 첫 줄만 가려서 읽는다(배포 성공 알림, D23).
 const deploymentSchema = z
   .object({
     uid: z.string().min(1).optional(),
@@ -37,7 +37,13 @@ const deploymentSchema = z
     target: z.string().nullish(),
     errorCode: z.string().nullish(),
     inspectorUrl: httpsUrl.nullish(),
-    meta: z.object({ githubCommitSha: z.string().nullish() }).nullish(),
+    // 커밋 메시지는 형식이 달라도 배포 기록을 버리지 않는다(제목만 비운다).
+    meta: z
+      .object({
+        githubCommitSha: z.string().nullish(),
+        githubCommitMessage: z.string().nullish().catch(null),
+      })
+      .nullish(),
   })
   .transform(({ uid, id, readyState, state, ...rest }, ctx) => {
     // API 문서는 uid·readyState, 다른 경로의 응답은 id·state로 준다.
@@ -136,6 +142,8 @@ export async function collectVercel(
         state,
         createdAt,
         readyAt: ready == null ? null : new Date(ready).toISOString(),
+        title: meta?.githubCommitMessage ? maskCommitTitle(meta.githubCommitMessage) : null,
+        link: inspectorUrl ?? null,
       });
 
       if (state === "ERROR") {

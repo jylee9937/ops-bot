@@ -1011,13 +1011,16 @@ export async function recordDeploys(
   now: Date,
 ): Promise<void> {
   if (deploys.length === 0) return;
+  // 처음 본 배포만 announce = 1이다(D23). 이미 있던 배포는 갱신해도 그대로 둔다.
   await db.batch(
     deploys.map((deploy) => ({
-      sql: `INSERT INTO deploys (deployment_id, target, sha, state, created_at, ready_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+      sql: `INSERT INTO deploys (deployment_id, target, sha, state, created_at, ready_at, title, link, announce, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
             ON CONFLICT (deployment_id) DO UPDATE
             SET state = excluded.state, sha = COALESCE(excluded.sha, deploys.sha),
                 ready_at = COALESCE(excluded.ready_at, deploys.ready_at),
+                title = COALESCE(excluded.title, deploys.title),
+                link = COALESCE(excluded.link, deploys.link),
                 updated_at = excluded.updated_at
             WHERE deploys.state NOT IN (${FINAL_DEPLOY_STATES})
                OR excluded.state IN (${FINAL_DEPLOY_STATES})`,
@@ -1028,11 +1031,193 @@ export async function recordDeploys(
         deploy.state,
         deploy.createdAt,
         deploy.readyAt,
+        deploy.title ?? null,
+        deploy.link ?? null,
         now.toISOString(),
       ],
     })),
     "write",
   );
+}
+
+/** 배포 성공 알림을 아직 끝내지 않은 배포(D23). 상태가 끝난 것만, 오래된 것부터. */
+export type DeployNotice = {
+  deploymentId: string;
+  sha: string | null;
+  state: string;
+  createdAt: string;
+  readyAt: string | null;
+  title: MaskedText | null;
+  link: string | null;
+};
+
+export async function listDeployNotices(db: Client, target: string, limit: number): Promise<DeployNotice[]> {
+  const { rows } = await db.execute({
+    sql: `SELECT deployment_id, sha, state, created_at, ready_at, title, link FROM deploys
+          WHERE target = ? AND announce = 1 AND announced_at IS NULL AND state IN (${FINAL_DEPLOY_STATES})
+          ORDER BY created_at, deployment_id
+          LIMIT ?`,
+    args: [target, limit],
+  });
+  return rows.map((row) => ({
+    deploymentId: String(row.deployment_id),
+    sha: row.sha == null ? null : String(row.sha),
+    state: String(row.state),
+    createdAt: String(row.created_at),
+    readyAt: row.ready_at == null ? null : String(row.ready_at),
+    title: row.title == null ? null : maskedFromStore(String(row.title)),
+    link: row.link == null ? null : String(row.link),
+  }));
+}
+
+/** 알렸거나 알리지 않기로 한 배포를 끝낸다. 이미 끝난 배포는 그대로 둔다. */
+export async function markDeployAnnounced(db: Client, deploymentId: string, now: Date): Promise<void> {
+  await db.execute({
+    sql: "UPDATE deploys SET announced_at = ? WHERE deployment_id = ? AND announced_at IS NULL",
+    args: [now.toISOString(), deploymentId],
+  });
+}
+
+/** 아침 정리(D24)에 쓰는 하루치 숫자. 내용(제목·지문)은 담지 않는다. */
+export type DigestSite = {
+  deploys: { ready: number; error: number; canceled: number };
+  // 그날 마지막으로 발생한 incident(등급별). 외부 감시 다운도 포함한다.
+  active: Record<Severity, number>;
+  resolved: number;
+  // 지금 열려 있는 incident(등급별).
+  open: Record<Severity, number>;
+  // 그날 다운이었던 외부 감시 수.
+  uptimeDown: number;
+};
+
+export type DigestStats = {
+  runs: { total: number; ok: number; heartbeats: number };
+  sites: Record<string, DigestSite>;
+};
+
+function emptyDigestSite(): DigestSite {
+  return {
+    deploys: { ready: 0, error: 0, canceled: 0 },
+    active: { P1: 0, P2: 0, P3: 0 },
+    resolved: 0,
+    open: { P1: 0, P2: 0, P3: 0 },
+    uptimeDown: 0,
+  };
+}
+
+function isSeverity(value: unknown): value is Severity {
+  return value === "P1" || value === "P2" || value === "P3";
+}
+
+/**
+ * [from, to) 구간의 숫자를 읽는다. 열린 incident 수만 지금 기준이다.
+ * 'incident가 그날 활동했는가'는 마지막 발생 시각으로 본다. 같은 incident가 다음 날에도 발생하면 다음 날로 넘어간다.
+ */
+export async function readDigestStats(
+  db: Client,
+  targetIds: readonly string[],
+  from: string,
+  to: string,
+): Promise<DigestStats> {
+  const sites: Record<string, DigestSite> = {};
+  for (const id of targetIds) sites[id] = emptyDigestSite();
+  const site = (id: unknown) => sites[String(id)];
+  const count = (value: unknown) => Number(value ?? 0);
+
+  const [runs, deploys, active, resolved, open, uptime] = await db.batch(
+    [
+      {
+        sql: `SELECT COUNT(*) AS total,
+                     SUM(CASE WHEN status = 'done' AND steps_ok = steps_total THEN 1 ELSE 0 END) AS ok,
+                     SUM(CASE WHEN heartbeat = 'sent' THEN 1 ELSE 0 END) AS heartbeats
+              FROM collect_runs WHERE caller = 'cron' AND started_at >= ? AND started_at < ?`,
+        args: [from, to],
+      },
+      {
+        sql: `SELECT target, state, COUNT(*) AS n FROM deploys
+              WHERE COALESCE(ready_at, created_at) >= ? AND COALESCE(ready_at, created_at) < ?
+              GROUP BY target, state`,
+        args: [from, to],
+      },
+      {
+        sql: `SELECT target, severity, COUNT(*) AS n FROM incidents
+              WHERE last_seen >= ? AND last_seen < ? GROUP BY target, severity`,
+        args: [from, to],
+      },
+      {
+        sql: `SELECT target, COUNT(*) AS n FROM incidents
+              WHERE resolved_at >= ? AND resolved_at < ? GROUP BY target`,
+        args: [from, to],
+      },
+      { sql: "SELECT target, severity, COUNT(*) AS n FROM incidents WHERE status = 'open' GROUP BY target, severity", args: [] },
+      {
+        // 그날 다운이었던 감시: 다운이 그날이 끝나기 전에 시작했고 그날이 시작하기 전에 회복되지 않은 것.
+        // 외부 감시 incident의 last_seen은 지금 다운이 시작된 시각이다(다운이 이어지는 동안 바뀌지 않음).
+        sql: `SELECT target, COUNT(*) AS n FROM incidents
+              WHERE fingerprint LIKE 'uptime:%' AND last_seen < ?
+                AND (status = 'open' OR resolved_at >= ?)
+              GROUP BY target`,
+        args: [to, from],
+      },
+    ],
+    "read",
+  );
+
+  const totals = runs.rows[0];
+  for (const row of deploys.rows) {
+    const entry = site(row.target);
+    if (!entry) continue;
+    if (row.state === "READY") entry.deploys.ready += count(row.n);
+    else if (row.state === "ERROR") entry.deploys.error += count(row.n);
+    else if (row.state === "CANCELED") entry.deploys.canceled += count(row.n);
+  }
+  for (const row of active.rows) {
+    const entry = site(row.target);
+    if (entry && isSeverity(row.severity)) entry.active[row.severity] += count(row.n);
+  }
+  for (const row of resolved.rows) {
+    const entry = site(row.target);
+    if (entry) entry.resolved += count(row.n);
+  }
+  for (const row of open.rows) {
+    const entry = site(row.target);
+    if (entry && isSeverity(row.severity)) entry.open[row.severity] += count(row.n);
+  }
+  for (const row of uptime.rows) {
+    const entry = site(row.target);
+    if (entry) entry.uptimeDown += count(row.n);
+  }
+  return {
+    runs: { total: count(totals?.total), ok: count(totals?.ok), heartbeats: count(totals?.heartbeats) },
+    sites,
+  };
+}
+
+/** 다른 실행이 아침 정리를 보내다 죽었다고 볼 시간. digest route의 maxDuration보다 길다. */
+const DIGEST_CLAIM_TTL_MS = 10 * 60_000;
+
+/**
+ * 그날(KST `YYYY-MM-DD`) 아침 정리를 보낼 차례를 잡는다. 이미 보냈거나 다른 실행이 보내는 중이면 false.
+ * 보내다 죽은 표는 10분이 지나면 다시 잡을 수 있다.
+ */
+export async function claimDigest(db: Client, day: string, now: Date): Promise<boolean> {
+  const { rows } = await db.execute({
+    sql: `INSERT INTO digests (day, claimed_at) VALUES (?, ?)
+          ON CONFLICT (day) DO UPDATE SET claimed_at = excluded.claimed_at
+          WHERE digests.sent_at IS NULL AND digests.claimed_at < ?
+          RETURNING day`,
+    args: [day, now.toISOString(), isoBefore(now, DIGEST_CLAIM_TTL_MS)],
+  });
+  return rows.length > 0;
+}
+
+export async function markDigestSent(db: Client, day: string, now: Date): Promise<void> {
+  await db.execute({ sql: "UPDATE digests SET sent_at = ? WHERE day = ?", args: [now.toISOString(), day] });
+}
+
+/** 보내지 못한 표를 풀어 다시 실행하면 바로 보낼 수 있게 한다. */
+export async function releaseDigest(db: Client, day: string): Promise<void> {
+  await db.execute({ sql: "DELETE FROM digests WHERE day = ? AND sent_at IS NULL", args: [day] });
 }
 
 export async function getCursor(
@@ -1113,6 +1298,7 @@ export async function purgeExpired(db: Client, now: Date): Promise<void> {
       { sql: "DELETE FROM locks WHERE expires_at < ?", args: [now.toISOString()] },
       { sql: "DELETE FROM analysis_usage WHERE day < ?", args: [cutoff.slice(0, 10)] },
       { sql: "DELETE FROM command_usage WHERE day < ?", args: [cutoff.slice(0, 10)] },
+      { sql: "DELETE FROM digests WHERE day < ?", args: [cutoff.slice(0, 10)] },
       { sql: "DELETE FROM collect_runs WHERE started_at < ?", args: [isoBefore(now, RUN_RETENTION_MS)] },
       { sql: "DELETE FROM slack_requests WHERE seen_at < ?", args: [isoBefore(now, SLACK_REQUEST_RETENTION_MS)] },
     ],

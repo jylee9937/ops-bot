@@ -70,6 +70,19 @@ export function maskLogMessage(raw: string): MaskedText {
   return finish(beforeColon(firstLine(raw)), "(메시지 없음)");
 }
 
+// 커밋 제목 안의 주소. 쿼리에 토큰이 붙을 수 있어 통째로 숨긴다.
+const URL_ANYWHERE = /[a-z][a-z0-9+.-]*:\/\/\S*/gi;
+
+/**
+ * 커밋 메시지의 첫 줄(배포 성공 알림용, D23). `feat: …`처럼 콜론 뒤가 내용이라 로그 메시지와 달리 남긴다.
+ * 주소·개인정보·토큰처럼 보이는 값은 숨긴다. 본문과 작성자는 읽지 않는다. 남는 글이 없으면 null이다.
+ */
+export function maskCommitTitle(raw: string): MaskedText | null {
+  // 토큰을 먼저 숨긴다. 숫자 정규식이 먼저 돌면 토큰이 조각나 그대로 남는다.
+  const text = scrub(withoutTokens(firstLine(raw).replace(URL_ANYWHERE, "[주소]")));
+  return text ? finish(text, "") : null;
+}
+
 /**
  * 예외는 타입을 남기고, 메시지는 `[태그]`로 시작할 때만 고정 문구를 함께 남긴다.
  * 태그 없는 예외 메시지는 코드 문구인지 변수가 섞였는지 구분할 수 없어 버린다.

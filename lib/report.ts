@@ -20,13 +20,16 @@ import {
   getClaimedIncident,
   getIncident,
   listClaimed,
+  listDeployNotices,
   listResolveNotices,
+  markDeployAnnounced,
   markNoticeTried,
   muteIncident,
   releaseClaim,
   releaseLock,
   resolveIncident,
   saveAnalysis,
+  type DeployNotice,
   type Incident,
   type ResolveNotice,
   type StoredAnalysis,
@@ -150,8 +153,10 @@ export function kst(iso: string | Date): string {
   return `${pad(date.getUTCMonth() + 1)}/${pad(date.getUTCDate())} ${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}`;
 }
 
+/** 글자(코드 포인트) 단위로 자른다. UTF-16 단위로 자르면 이모지가 반으로 갈린다. */
 function clip(text: string, limit: number): string {
-  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
+  const chars = Array.from(text);
+  return chars.length <= limit ? text : `${chars.slice(0, limit - 1).join("")}…`;
 }
 
 /** https 주소만 쓴다. mrkdwn 링크를 끊는 `|`는 인코딩한다. */
@@ -894,4 +899,85 @@ export async function handleAction(
   await muteIncident(db, target.id, incident.fingerprint, until, now);
   const updated = (await getIncident(db, incident.id)) ?? incident;
   return replace(incidentMessage(target, updated, { state: { kind: "muted", until, by }, sites: targets }));
+}
+
+/** 배포 성공 알림을 보낼 수 있는 시간(D23). 늦게 읽은 배포는 알리지 않고 넘긴다(아침 정리에는 남는다). */
+export const DEPLOY_NOTICE_MAX_AGE_MS = 2 * 60 * 60_000;
+/** 실행마다 사이트당 끝낼 배포 수. 넘는 몫은 다음 실행이 한다. */
+export const DEPLOY_NOTICE_LIMIT = 5;
+const DEPLOY_TITLE_LIMIT = 100;
+const SHORT_SHA = 7;
+
+/** `15초`, `2분 5초`. 만든 뒤 READY까지 걸린 시간(대기 포함)이다. */
+function durationText(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1_000));
+  if (seconds < 60) return `${seconds}초`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest === 0 ? `${minutes}분` : `${minutes}분 ${rest}초`;
+}
+
+/**
+ * 배포 성공 한 줄(D23). 버튼 없이 시각·짧은 해시·걸린 시간과 커밋 제목, 배포 링크만 싣는다.
+ * 커밋 제목은 입구에서 가렸지만 사람이 쓴 글이라 이스케이프한다.
+ */
+export function deployNoticeMessage(target: Target, deploy: DeployNotice): SlackMessage {
+  const readyAt = deploy.readyAt ?? deploy.createdAt;
+  const facts = [`완료 · ${kst(readyAt)}`];
+  if (deploy.sha) facts.push(`\`${deploy.sha.slice(0, SHORT_SHA)}\``);
+  if (deploy.readyAt) {
+    const took = new Date(deploy.readyAt).getTime() - new Date(deploy.createdAt).getTime();
+    if (Number.isFinite(took) && took >= 0) facts.push(`빌드 ${durationText(took)}`);
+  }
+  const label = `[배포][${target.name}]`;
+  const lines = [`*${escapeSlack(label)}* ${facts.join(" · ")}`];
+  if (deploy.title) lines.push(escapeSlack(clip(deploy.title, DEPLOY_TITLE_LIMIT)));
+  const link = deploy.link ? safeLink(deploy.link) : null;
+  if (link) lines.push(`<${link}|배포 보기>`);
+  return {
+    channel: target.slackChannel,
+    text: escapeSlack(`${label} 완료 · ${kst(readyAt)}`),
+    blocks: [{ type: "section", text: mrkdwn(lines.join("\n")) }],
+  };
+}
+
+export type DeployNoticeResult = { sent: number; skipped: number; error: unknown };
+
+/**
+ * 처음 본 production 배포가 READY가 됐으면 사이트 채널에 한 줄 알린다(D23).
+ * READY가 아닌 끝 상태(실패는 incident 알림이 따로 간다)와 2시간 넘게 늦게 읽은 배포는 보내지 않고 끝낸다.
+ * 보내다 실패하면 남겨 두고 멈춘다. 다음 실행이 다시 보내고, 2시간이 지나면 넘긴다.
+ */
+export async function deliverDeployNotices(
+  db: Client,
+  target: Target,
+  now: Date,
+  post: (message: SlackMessage) => Promise<unknown>,
+  { sleep = wait, shouldStop = () => false }: Pick<DeliveryOptions, "sleep" | "shouldStop"> = {},
+): Promise<DeployNoticeResult> {
+  const result: DeployNoticeResult = { sent: 0, skipped: 0, error: null };
+  let sentBefore = false;
+  for (const deploy of await listDeployNotices(db, target.id, DEPLOY_NOTICE_LIMIT)) {
+    const readyAt = new Date(deploy.readyAt ?? deploy.createdAt).getTime();
+    if (deploy.state !== "READY" || !(now.getTime() - readyAt <= DEPLOY_NOTICE_MAX_AGE_MS)) {
+      await markDeployAnnounced(db, deploy.deploymentId, now);
+      result.skipped++;
+      continue;
+    }
+    if (sentBefore) await sleep(SEND_INTERVAL_MS);
+    if (shouldStop()) {
+      result.error = new DeliveryStopped();
+      break;
+    }
+    sentBefore = true;
+    try {
+      await post(deployNoticeMessage(target, deploy));
+    } catch (error) {
+      result.error = error;
+      break;
+    }
+    await markDeployAnnounced(db, deploy.deploymentId, now);
+    result.sent++;
+  }
+  return result;
 }
