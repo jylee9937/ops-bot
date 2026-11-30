@@ -144,6 +144,7 @@ const NOTICE_LABEL: Record<ResolveNotice, string> = {
   sentry_resolved: "Sentry에서 해결됨",
   sentry_ignored: "Sentry에서 무시됨",
   sentry_missing: "Sentry에서 사라져 닫음",
+  deploy_recovered: "다음 배포가 성공해 닫음",
 };
 
 /** `MM/DD HH:mm`(KST). */

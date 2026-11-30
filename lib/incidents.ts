@@ -117,6 +117,7 @@ export type StoredAnalysis = {
 /**
  * 자동으로 닫힌 이유. 상세 알림 메시지를 이 이유로 고친다.
  * 외부 감시: 다시 UP · 멈춤 · 목록에서 사라짐. Sentry: 해결 · 무시 · issue가 사라짐(404).
+ * 배포 실패: 같은 사이트의 더 나중 배포가 성공함(D25).
  */
 export const RESOLVE_NOTICES = [
   "recovered",
@@ -125,6 +126,7 @@ export const RESOLVE_NOTICES = [
   "sentry_resolved",
   "sentry_ignored",
   "sentry_missing",
+  "deploy_recovered",
 ] as const;
 export type ResolveNotice = (typeof RESOLVE_NOTICES)[number];
 
@@ -647,6 +649,33 @@ export async function listOpenSentryIncidents(
   limit: number,
 ): Promise<Incident[]> {
   return listOpenByPrefix(db, targetId, "sentry:", limit);
+}
+
+/**
+ * 열린 배포 실패 incident 중 같은 사이트에 더 나중에 만든 배포가 READY가 된 것(D25).
+ * '나중'은 실패한 배포를 만든 시각으로 잰다. 그 배포를 기록하지 못했으면(webhook만 받음) incident의 처음 시각으로 잰다.
+ * 예전 배포로 되돌리기(rollback)는 새 배포를 만들지 않아 여기에 걸리지 않는다.
+ */
+export async function listRecoveredDeployFailures(
+  db: Client,
+  targetId: string,
+  limit: number,
+): Promise<Incident[]> {
+  const { rows } = await db.execute({
+    sql: `SELECT i.* FROM incidents i
+          WHERE i.target = ? AND i.status = 'open' AND i.fingerprint LIKE 'vercel:%:ERROR'
+            AND EXISTS (
+              SELECT 1 FROM deploys r
+              WHERE r.target = i.target AND r.state = 'READY'
+                AND r.created_at > COALESCE(
+                  (SELECT f.created_at FROM deploys f
+                    WHERE f.deployment_id = json_extract(i.evidence, '$.sourceId')),
+                  i.first_seen)
+            )
+          ORDER BY i.last_seen LIMIT ?`,
+    args: [targetId, limit],
+  });
+  return rows.map(toIncident);
 }
 
 /** 감시 상태로 해결 여부를 확인할 열린 외부 감시 incident. */
