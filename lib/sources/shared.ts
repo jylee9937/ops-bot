@@ -7,6 +7,9 @@ export const FIRST_RUN_LOOKBACK_MS = 60 * 60_000;
 export const MAX_PAGES = 5;
 const REQUEST_TIMEOUT_MS = 10_000;
 
+/** 외부 요청을 보내는 곳. 알림 출처(SignalSource)에 아침 정리가 읽는 가입 숫자를 더한다. */
+export type SourceName = SignalSource | "signups";
+
 export type SourceErrorReason =
   | "auth"
   | "rate_limit"
@@ -22,7 +25,7 @@ export class SourceError extends Error {
   override name = "SourceError";
 
   constructor(
-    readonly source: SignalSource,
+    readonly source: SourceName,
     readonly reason: SourceErrorReason,
     readonly status?: number,
   ) {
@@ -47,11 +50,16 @@ function reasonFor(status: number): SourceErrorReason {
   return "bad_request";
 }
 
+/**
+ * `redirect: "manual"`이면 리다이렉트를 따라가지 않는다. 3xx는 응답 그대로 실패(bad_request)가 된다.
+ * 다른 출처로 가면 fetch가 Authorization을 떼므로 비밀은 새지 않지만, 로그인 화면 같은 엉뚱한 응답을
+ * 형식 오류로 남기지 않으려는 것이다.
+ */
 export async function getJson(
-  source: SignalSource,
+  source: SourceName,
   url: URL,
   token: string,
-  { fetchImpl = fetch, signal }: RequestOptions,
+  { fetchImpl = fetch, signal, redirect }: RequestOptions & { redirect?: RequestRedirect },
 ): Promise<{ body: unknown; headers: Headers }> {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 
@@ -60,6 +68,7 @@ export async function getJson(
     response = await fetchImpl(url, {
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      ...(redirect ? { redirect } : {}),
     });
   } catch {
     throw new SourceError(source, "network");
@@ -79,7 +88,7 @@ export async function getJson(
  * 응답 본문을 JSON으로 읽어 돌려준다. 형식은 부른 쪽이 본다. 읽지 못하면 형식 오류다.
  */
 export async function sendJson(
-  source: SignalSource,
+  source: SourceName,
   url: URL,
   token: string,
   method: "PUT",

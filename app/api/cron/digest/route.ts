@@ -1,7 +1,7 @@
 import { reasonOf } from "@/lib/collect";
 import { cronAuth } from "@/lib/cron-auth";
 import { runDigest } from "@/lib/digest";
-import { EnvError, loadCollectEnv, loadDigestChannel } from "@/lib/env";
+import { EnvError, loadCollectEnv, loadDigestChannel, loadSignupStatsToken } from "@/lib/env";
 import { openDb } from "@/lib/incidents";
 
 export const maxDuration = 60;
@@ -33,7 +33,14 @@ export async function GET(request: Request): Promise<Response> {
   let db: ReturnType<typeof openDb> | undefined;
   try {
     db = openDb();
-    const result = await runDigest({ db, targets: env.targets, slack: env.slack, channel });
+    const result = await runDigest({
+      db,
+      targets: env.targets,
+      slack: env.slack,
+      channel,
+      // 없거나 틀려도 정리는 보낸다. 그 사이트의 이메일 인증 줄만 '숫자를 읽지 못함'이 된다.
+      signupStatsToken: loadSignupStatsToken(process.env),
+    });
     console.info(`[digest] ${result.day} ${result.status}`);
     return Response.json(result);
   } catch (error) {

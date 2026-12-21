@@ -1,7 +1,7 @@
 import type { Client } from "@libsql/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDb } from "./__fixtures__/test-db";
-import { digestMessage, digestWindow, EXPECTED_DAILY_RUNS, runDigest } from "./digest";
+import { digestMessage, digestWindow, EXPECTED_DAILY_RUNS, readSignups, runDigest } from "./digest";
 import { readDigestStats, recordDeploys, recordRun, type DigestStats } from "./incidents";
 import type { Target } from "./targets";
 
@@ -21,6 +21,17 @@ const SITE_B: Target = {
   areas: [],
 };
 
+// 가입 숫자 집계 주소를 둔 사이트
+const SITE_S: Target = {
+  id: "site-s",
+  name: "사이트 S",
+  vercel: { projectId: "prj_s", productionBranch: "main" },
+  signups: { url: "https://site-s.example/api/ops/signup-stats" },
+  slackChannel: "#ops-s",
+  areas: [],
+};
+const SIGNUP_TOKEN = "signup-stats-secret-0123456789abcdef";
+
 // 11/30 08:00 KST = 11/29 23:00 UTC. 정리하는 날은 11/29(KST) = 11/28 15:00 ~ 11/29 15:00 UTC.
 const CRON_AT = new Date("2026-11-29T23:00:00.000Z");
 const FROM = "2026-11-28T15:00:00.000Z";
@@ -29,6 +40,19 @@ const TO = "2026-11-29T15:00:00.000Z";
 function blocksText(message: { blocks: { type: string; text?: { text: string } }[] }): string {
   return message.blocks.map((block) => block.text?.text ?? "").join("\n\n");
 }
+
+const emptySite = (): DigestStats["sites"][string] => ({
+  deploys: { ready: 0, error: 0, canceled: 0 },
+  active: { P1: 0, P2: 0, P3: 0 },
+  resolved: 0,
+  open: { P1: 0, P2: 0, P3: 0 },
+  uptimeDown: 0,
+});
+const ALL_RUNS_OK: DigestStats["runs"] = {
+  total: EXPECTED_DAILY_RUNS,
+  ok: EXPECTED_DAILY_RUNS,
+  heartbeats: EXPECTED_DAILY_RUNS,
+};
 
 async function insertIncident(
   db: Client,
@@ -174,13 +198,7 @@ describe("readDigestStats", () => {
 });
 
 describe("digestMessage", () => {
-  const empty = (): DigestStats["sites"][string] => ({
-    deploys: { ready: 0, error: 0, canceled: 0 },
-    active: { P1: 0, P2: 0, P3: 0 },
-    resolved: 0,
-    open: { P1: 0, P2: 0, P3: 0 },
-    uptimeDown: 0,
-  });
+  const empty = emptySite;
 
   it("문제가 없던 날도 보내고 '조용한 하루'로 끝낸다", () => {
     const message = digestMessage(
@@ -227,13 +245,149 @@ describe("digestMessage", () => {
   });
 });
 
+describe("digestMessage · 이메일 인증", () => {
+  const quietStats = (): DigestStats => ({ runs: ALL_RUNS_OK, sites: { "site-s": emptySite() } });
+
+  it("24시간 넘게 미인증이 없으면 줄을 남기고 조용한 하루로 끝낸다", () => {
+    const text = blocksText(
+      digestMessage("#ops-digest", "2026-11-29", [SITE_S], quietStats(), {
+        "site-s": { emailSignups: 3, unconfirmedOver24h: 0 },
+      }),
+    );
+    expect(text).toContain(
+      "*사이트 S*\n• 배포: 없음\n• 그날 발생한 알림: 없음 · 해결 0건\n• 지금 열린 알림: 없음\n• 이메일 인증: 최근 7일 가입 3명 · 24시간 넘게 미인증 없음",
+    );
+    expect(text).toContain("조용한 하루였습니다.");
+  });
+
+  it("가입이 없어도 0명으로 적는다(줄이 사라지면 조회가 꺼진 것과 구별할 수 없다)", () => {
+    const text = blocksText(
+      digestMessage("#ops-digest", "2026-11-29", [SITE_S], quietStats(), {
+        "site-s": { emailSignups: 0, unconfirmedOver24h: 0 },
+      }),
+    );
+    expect(text).toContain("• 이메일 인증: 최근 7일 가입 0명 · 24시간 넘게 미인증 없음");
+    expect(text).toContain("조용한 하루였습니다.");
+  });
+
+  it("미인증이 있으면 사람 수만 적고 조용한 하루를 붙이지 않는다", () => {
+    const text = blocksText(
+      digestMessage("#ops-digest", "2026-11-29", [SITE_S], quietStats(), {
+        "site-s": { emailSignups: 5, unconfirmedOver24h: 2 },
+      }),
+    );
+    expect(text).toContain("• 이메일 인증: 최근 7일 가입 5명 · 24시간 넘게 미인증 2명 — 확인 필요");
+    expect(text).not.toContain("조용한 하루");
+  });
+
+  it.each([
+    ["읽지 못함(null)", { "site-s": null }],
+    ["숫자가 아예 없음", {}],
+  ])("숫자를 읽지 못하면 그렇게 적고 조용한 하루를 붙이지 않는다: %s", (_label, signups) => {
+    const text = blocksText(digestMessage("#ops-digest", "2026-11-29", [SITE_S], quietStats(), signups));
+    expect(text).toContain("• 이메일 인증: 숫자를 읽지 못함 — 확인 필요");
+    expect(text).not.toContain("조용한 하루");
+  });
+
+  it("가입 숫자를 설정하지 않은 사이트에는 줄이 없고 조용한 하루 판단에도 끼지 않는다", () => {
+    const text = blocksText(
+      digestMessage("#ops-digest", "2026-11-29", [SITE_A], { runs: ALL_RUNS_OK, sites: { "site-a": emptySite() } }),
+    );
+    expect(text).not.toContain("이메일 인증");
+    expect(text).toContain("조용한 하루였습니다.");
+  });
+
+  it("사이트의 다른 숫자를 읽지 못해도 이메일 인증 줄은 싣는다", () => {
+    const text = blocksText(
+      digestMessage("#ops-digest", "2026-11-29", [SITE_S], { runs: ALL_RUNS_OK, sites: {} }, {
+        "site-s": { emailSignups: 1, unconfirmedOver24h: 1 },
+      }),
+    );
+    expect(text).toContain("*사이트 S*\n• 숫자를 읽지 못함\n• 이메일 인증: 최근 7일 가입 1명 · 24시간 넘게 미인증 1명 — 확인 필요");
+  });
+});
+
+describe("readSignups", () => {
+  const SITE_S2: Target = { ...SITE_S, id: "site-s2", signups: { url: "https://site-s2.example/api/ops/signup-stats" } };
+  let requests: { url: string; authorization: string | null }[];
+  let responses: Record<string, () => Response>;
+  let errors: ReturnType<typeof vi.spyOn>;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    requests.push({ url: url.toString(), authorization: new Headers(init?.headers).get("authorization") });
+    const respond = responses[url.hostname];
+    if (!respond) throw new TypeError("fetch failed");
+    return respond();
+  };
+
+  beforeEach(() => {
+    requests = [];
+    responses = {};
+    errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("가입 숫자를 설정한 사이트만 비밀을 붙여 읽는다", async () => {
+    responses["site-s.example"] = () => Response.json({ emailSignups: 2, unconfirmedOver24h: 0 });
+    expect(await readSignups([SITE_A, SITE_S], SIGNUP_TOKEN, { fetchImpl })).toEqual({
+      "site-s": { emailSignups: 2, unconfirmedOver24h: 0 },
+    });
+    expect(requests).toEqual([{ url: "https://site-s.example/api/ops/signup-stats", authorization: `Bearer ${SIGNUP_TOKEN}` }]);
+  });
+
+  it("설정한 사이트가 없으면 아무 데도 묻지 않는다", async () => {
+    expect(await readSignups([SITE_A, SITE_B], SIGNUP_TOKEN, { fetchImpl })).toEqual({});
+    expect(requests).toEqual([]);
+  });
+
+  it("비밀이 없으면 묻지 않고 null로 두며, 변수 이름만 로그에 남긴다", async () => {
+    expect(await readSignups([SITE_S], null, { fetchImpl })).toEqual({ "site-s": null });
+    expect(requests).toEqual([]);
+    expect(errors).toHaveBeenCalledWith("[digest] site-s 가입 숫자: SIGNUP_STATS_TOKEN을 확인하세요");
+  });
+
+  it("한 사이트가 실패해도 던지지 않고 다른 사이트는 읽는다. 로그에는 이유만 남긴다", async () => {
+    responses["site-s.example"] = () => Response.json({ error: "down" }, { status: 503 });
+    responses["site-s2.example"] = () => Response.json({ emailSignups: 1, unconfirmedOver24h: 1 });
+    expect(await readSignups([SITE_S, SITE_S2], SIGNUP_TOKEN, { fetchImpl })).toEqual({
+      "site-s": null,
+      "site-s2": { emailSignups: 1, unconfirmedOver24h: 1 },
+    });
+    expect(errors).toHaveBeenCalledWith("[digest] site-s 가입 숫자 실패: server (503)");
+    const logged = errors.mock.calls.flat().join("\n");
+    expect(logged).not.toContain(SIGNUP_TOKEN);
+    expect(logged).not.toContain("site-s.example");
+  });
+
+  it.each([
+    ["연결 끊김", () => {
+      throw new TypeError("fetch failed");
+    }, "network"],
+    ["형식 오류", () => Response.json({ emailSignups: "많음" }), "invalid_response"],
+    ["인증 오류", () => Response.json({}, { status: 401 }), "auth (401)"],
+    ["리다이렉트", () => new Response(null, { status: 302, headers: { Location: "/login" } }), "bad_request (302)"],
+  ])("실패하면 null: %s", async (_label, respond, reason) => {
+    responses["site-s.example"] = respond;
+    expect(await readSignups([SITE_S], SIGNUP_TOKEN, { fetchImpl })).toEqual({ "site-s": null });
+    expect(errors).toHaveBeenCalledWith(`[digest] site-s 가입 숫자 실패: ${reason}`);
+  });
+});
+
 describe("runDigest", () => {
   let db: Client;
   let cleanup: () => void;
   let posts: { url: string; body: Record<string, unknown> }[];
   let slackOk: boolean;
+  let signupRequests: string[];
+  let signupResponse: () => Response;
 
   const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname !== "slack.com") {
+      signupRequests.push(new Headers(init?.headers).get("authorization") ?? "");
+      return signupResponse();
+    }
     posts.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) });
     return slackOk ? Response.json({ ok: true, ts: "1.2", channel: "C123" }) : Response.json({ ok: false, error: "channel_not_found" });
   };
@@ -245,13 +399,21 @@ describe("runDigest", () => {
     now: () => now,
     fetchImpl,
   });
+  const postedText = (index = 0) =>
+    (posts[index].body.blocks as { text: { text: string } }[]).map((block) => block.text.text).join("\n\n");
 
   beforeEach(async () => {
     ({ db, cleanup } = await createTestDb());
     posts = [];
     slackOk = true;
+    signupRequests = [];
+    signupResponse = () => Response.json({ emailSignups: 0, unconfirmedOver24h: 0 });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
   });
-  afterEach(() => cleanup());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+  });
 
   it("전날 정리를 한 번만 보낸다", async () => {
     expect(await runDigest(deps())).toEqual({ status: "sent", day: "2026-11-29" });
@@ -268,6 +430,47 @@ describe("runDigest", () => {
     slackOk = true;
     expect(await runDigest(deps())).toEqual({ status: "sent", day: "2026-11-29" });
     expect(posts).toHaveLength(2);
+  });
+
+  it("가입 숫자를 함께 읽어 싣는다. 비밀은 사이트에만 보내고 Slack에는 싣지 않는다", async () => {
+    signupResponse = () => Response.json({ emailSignups: 3, unconfirmedOver24h: 1 });
+    expect(await runDigest({ ...deps(), targets: [SITE_A, SITE_S], signupStatsToken: SIGNUP_TOKEN })).toMatchObject({ status: "sent" });
+    expect(signupRequests).toEqual([`Bearer ${SIGNUP_TOKEN}`]);
+    expect(posts).toHaveLength(1);
+    expect(postedText()).toContain("• 이메일 인증: 최근 7일 가입 3명 · 24시간 넘게 미인증 1명 — 확인 필요");
+    expect(JSON.stringify(posts[0].body)).not.toContain(SIGNUP_TOKEN);
+  });
+
+  it.each([
+    ["서버 오류", () => Response.json({}, { status: 500 })],
+    ["연결 끊김", () => {
+      throw new TypeError("fetch failed");
+    }],
+    ["시간 초과", () => {
+      throw new DOMException("signal timed out", "TimeoutError");
+    }],
+    ["형식 오류", () => new Response("<html></html>")],
+  ])("가입 숫자를 읽지 못해도 정리는 보낸다: %s", async (_label, respond) => {
+    signupResponse = respond;
+    expect(await runDigest({ ...deps(), targets: [SITE_S], signupStatsToken: SIGNUP_TOKEN })).toMatchObject({ status: "sent" });
+    expect(posts).toHaveLength(1);
+    expect(postedText()).toContain("• 이메일 인증: 숫자를 읽지 못함 — 확인 필요");
+  });
+
+  it("비밀이 없으면 사이트에 묻지 않고 정리는 보낸다", async () => {
+    expect(await runDigest({ ...deps(), targets: [SITE_S] })).toMatchObject({ status: "sent" });
+    expect(signupRequests).toEqual([]);
+    expect(postedText()).toContain("• 이메일 인증: 숫자를 읽지 못함 — 확인 필요");
+  });
+
+  it("응답에 이메일·이름이 섞여 와도 Slack에는 숫자만 실린다", async () => {
+    signupResponse = () =>
+      Response.json({ emailSignups: 2, unconfirmedOver24h: 1, emails: ["someone@example.com"], names: ["홍길동"] });
+    await runDigest({ ...deps(), targets: [SITE_S], signupStatsToken: SIGNUP_TOKEN });
+    const body = JSON.stringify(posts[0].body);
+    expect(body).toContain("24시간 넘게 미인증 1명");
+    expect(body).not.toContain("someone@example.com");
+    expect(body).not.toContain("홍길동");
   });
 
   it("다른 실행이 보내는 중이면 건너뛰고, 10분이 지나면 다시 잡는다", async () => {

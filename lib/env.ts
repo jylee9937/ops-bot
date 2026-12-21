@@ -96,6 +96,18 @@ export function loadCollectEnv(env: Record<string, string | undefined>): Collect
   };
 }
 
+// 사이트 집계 주소에 보내는 비밀. 32자 이상의 영숫자·`-`·`_`(예: openssl rand -hex 32).
+const SIGNUP_STATS_TOKEN = /^[A-Za-z0-9_-]{32,256}$/;
+
+/**
+ * 가입 숫자 집계 주소의 비밀. 없거나 형식이 틀리면 null이다.
+ * 던지지 않는다: 이 값 때문에 아침 정리 전체가 멈추면 안 된다. 그때 그 줄은 '숫자를 읽지 못함'이 된다.
+ */
+export function loadSignupStatsToken(env: Record<string, string | undefined>): string | null {
+  const value = optional(env.SIGNUP_STATS_TOKEN);
+  return value !== undefined && SIGNUP_STATS_TOKEN.test(value) ? value : null;
+}
+
 // 채널 이름(#ops-digest) 또는 채널 id(C…).
 const DIGEST_CHANNEL = /^(?:#[^\s]{1,80}|C[A-Z0-9]{8,20})$/;
 

@@ -29,6 +29,25 @@ describe("parseTargets", () => {
     expect(without.uptime).toBeUndefined();
   });
 
+  it("가입 숫자 집계 주소를 읽는다(선택, https만)", () => {
+    const [withSignups, without] = parseTargets(
+      JSON.stringify([
+        { ...site, signups: { url: "https://www.site-a.example/api/ops/signup-stats" } },
+        { ...site, id: "site-b" },
+      ]),
+    );
+    expect(withSignups.signups).toEqual({ url: "https://www.site-a.example/api/ops/signup-stats" });
+    expect(without.signups).toBeUndefined();
+  });
+
+  it.each([
+    ["http", { url: "http://www.site-a.example/api/ops/signup-stats" }],
+    ["주소 아님", { url: "site-a.example/api" }],
+    ["주소 없음", {}],
+  ])("가입 숫자 집계 주소를 거부한다: %s", (_label, signups) => {
+    expect(() => parseTargets(JSON.stringify([{ ...site, signups }]))).toThrow(TargetsConfigError);
+  });
+
   it.each([
     ["빈 목록", []],
     ["대문자", ["WWW.SITE-A.EXAMPLE"]],

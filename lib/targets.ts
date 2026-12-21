@@ -29,6 +29,13 @@ const targetSchema = z.object({
         .min(1),
     })
     .optional(),
+  // 아침 정리의 이메일 인증 줄. 사이트가 숫자 두 개만 돌려주는 집계 주소(https)를 둔다. 없으면 줄을 싣지 않는다.
+  // 비밀은 SIGNUP_STATS_TOKEN 환경변수로 받는다(Authorization: Bearer).
+  signups: z
+    .object({
+      url: z.url({ protocol: /^https$/ }),
+    })
+    .optional(),
   slackChannel: z.string().regex(/^#[^\s]+$/),
   areas: z.array(areaSchema).default([]),
 });
