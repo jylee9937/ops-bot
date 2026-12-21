@@ -146,7 +146,9 @@ export async function readSignups(
     try {
       return [target.id, await fetchSignupCounts(url, token, request)];
     } catch (error) {
-      console.error(`[digest] ${target.id} 가입 숫자 실패: ${error instanceof SourceError ? error.reason : "internal"}`);
+      const reason =
+        error instanceof SourceError ? `${error.reason}${error.status ? ` (${error.status})` : ""}` : "internal";
+      console.error(`[digest] ${target.id} 가입 숫자 실패: ${reason}`);
       return [target.id, null];
     }
   };

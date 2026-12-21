@@ -50,11 +50,16 @@ function reasonFor(status: number): SourceErrorReason {
   return "bad_request";
 }
 
+/**
+ * `redirect: "manual"`이면 리다이렉트를 따라가지 않는다. 3xx는 응답 그대로 실패(bad_request)가 된다.
+ * 다른 출처로 가면 fetch가 Authorization을 떼므로 비밀은 새지 않지만, 로그인 화면 같은 엉뚱한 응답을
+ * 형식 오류로 남기지 않으려는 것이다.
+ */
 export async function getJson(
   source: SourceName,
   url: URL,
   token: string,
-  { fetchImpl = fetch, signal }: RequestOptions,
+  { fetchImpl = fetch, signal, redirect }: RequestOptions & { redirect?: RequestRedirect },
 ): Promise<{ body: unknown; headers: Headers }> {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 
@@ -63,6 +68,7 @@ export async function getJson(
     response = await fetchImpl(url, {
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      ...(redirect ? { redirect } : {}),
     });
   } catch {
     throw new SourceError(source, "network");

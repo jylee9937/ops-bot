@@ -354,7 +354,7 @@ describe("readSignups", () => {
       "site-s": null,
       "site-s2": { emailSignups: 1, unconfirmedOver24h: 1 },
     });
-    expect(errors).toHaveBeenCalledWith("[digest] site-s 가입 숫자 실패: server");
+    expect(errors).toHaveBeenCalledWith("[digest] site-s 가입 숫자 실패: server (503)");
     const logged = errors.mock.calls.flat().join("\n");
     expect(logged).not.toContain(SIGNUP_TOKEN);
     expect(logged).not.toContain("site-s.example");
@@ -365,7 +365,8 @@ describe("readSignups", () => {
       throw new TypeError("fetch failed");
     }, "network"],
     ["형식 오류", () => Response.json({ emailSignups: "많음" }), "invalid_response"],
-    ["인증 오류", () => Response.json({}, { status: 401 }), "auth"],
+    ["인증 오류", () => Response.json({}, { status: 401 }), "auth (401)"],
+    ["리다이렉트", () => new Response(null, { status: 302, headers: { Location: "/login" } }), "bad_request (302)"],
   ])("실패하면 null: %s", async (_label, respond, reason) => {
     responses["site-s.example"] = respond;
     expect(await readSignups([SITE_S], SIGNUP_TOKEN, { fetchImpl })).toEqual({ "site-s": null });

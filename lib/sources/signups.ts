@@ -21,13 +21,16 @@ const countsSchema = z
   })
   .refine((counts) => counts.unconfirmedOver24h <= counts.emailSignups);
 
-/** 집계 주소를 한 번 읽는다. 실패는 SourceError로 던진다(10초 제한). 메시지에 주소·비밀·응답 본문을 넣지 않는다. */
+/**
+ * 집계 주소를 한 번 읽는다. 실패는 SourceError로 던진다(10초 제한). 메시지에 주소·비밀·응답 본문을 넣지 않는다.
+ * 리다이렉트는 따라가지 않는다: 주소가 바뀌었거나 로그인 화면으로 보내면 `bad_request (3xx)`로 남는다.
+ */
 export async function fetchSignupCounts(
   url: string,
   token: string,
   request: RequestOptions = {},
 ): Promise<SignupCounts> {
-  const { body } = await getJson("signups", new URL(url), token, request);
+  const { body } = await getJson("signups", new URL(url), token, { ...request, redirect: "manual" });
   const parsed = countsSchema.safeParse(body);
   if (!parsed.success) throw new SourceError("signups", "invalid_response");
   return { emailSignups: parsed.data.emailSignups, unconfirmedOver24h: parsed.data.unconfirmedOver24h };

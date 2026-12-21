@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fakeFetch, jsonResponse } from "./__fixtures__/fake-fetch";
 import { SourceError } from "./shared";
 import { fetchSignupCounts } from "./signups";
@@ -74,6 +74,38 @@ describe("fetchSignupCounts", () => {
   it("연결이 끊기거나 10초 제한에 걸리면 network", async () => {
     expect((await failure([new TypeError("fetch failed")])).reason).toBe("network");
     expect((await failure([new DOMException("signal timed out", "TimeoutError")])).reason).toBe("network");
+  });
+
+  it("리다이렉트는 따라가지 않고 bad_request로 남긴다(로그인 화면을 형식 오류로 보지 않게)", async () => {
+    const redirects: (RequestRedirect | undefined)[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      redirects.push(init?.redirect);
+      return new Response(null, { status: 302, headers: { Location: "/login" } });
+    };
+    await expect(fetchSignupCounts(URL_A, TOKEN, { fetchImpl })).rejects.toMatchObject({
+      reason: "bad_request",
+      status: 302,
+    });
+    expect(redirects).toEqual(["manual"]);
+  });
+
+  describe("10초 제한", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("응답이 없으면 10초 제한 신호로 끊고 network로 남긴다", async () => {
+      // 가짜 타이머는 AbortSignal.timeout을 앞당기지 못한다. 제한 신호를 바꿔 끼워 연결을 확인한다.
+      const controller = new AbortController();
+      const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+      const fetchImpl: typeof fetch = (_input, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+
+      const result = fetchSignupCounts(URL_A, TOKEN, { fetchImpl });
+      controller.abort(new DOMException("signal timed out", "TimeoutError"));
+      await expect(result).rejects.toMatchObject({ reason: "network" });
+      expect(timeout).toHaveBeenCalledWith(10_000);
+    });
   });
 
   it("오류 메시지에 주소·비밀을 담지 않는다", async () => {
