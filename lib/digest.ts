@@ -9,6 +9,8 @@ import {
   type DigestStats,
 } from "./incidents";
 import { escapeSlack, mrkdwn, postMessage, type SlackMessage } from "./slack";
+import { SourceError, type RequestOptions } from "./sources/shared";
+import { fetchSignupCounts, SIGNUP_WINDOW_DAYS, type SignupCounts } from "./sources/signups";
 import type { Severity, Target } from "./targets";
 
 const KST_OFFSET_MS = 9 * 60 * 60_000;
@@ -64,6 +66,16 @@ function deployText({ ready, error, canceled }: DigestSite["deploys"]): string {
   return parts.join(" · ");
 }
 
+/** 사이트별 가입 숫자. null은 읽지 못함(비밀 없음·요청 실패·형식 오류). 가입 숫자를 설정하지 않은 사이트는 칸이 없다. */
+export type DigestSignups = Readonly<Record<string, SignupCounts | null>>;
+
+/** 0명이어도 줄을 남긴다. 줄이 없으면 조회가 꺼진 것과 0명을 구별할 수 없다. */
+function signupLine(counts: SignupCounts | null | undefined): string {
+  if (!counts) return "• 이메일 인증: 숫자를 읽지 못함 — 확인 필요";
+  const unconfirmed = counts.unconfirmedOver24h > 0 ? `${counts.unconfirmedOver24h}명 — 확인 필요` : "없음";
+  return `• 이메일 인증: 최근 ${SIGNUP_WINDOW_DAYS}일 가입 ${counts.emailSignups}명 · 24시간 넘게 미인증 ${unconfirmed}`;
+}
+
 function siteLines(target: Target, site: DigestSite): string[] {
   const lines = [
     `*${escapeSlack(target.name)}*`,
@@ -75,12 +87,16 @@ function siteLines(target: Target, site: DigestSite): string[] {
   return lines;
 }
 
-/** 문제가 없던 날인가: 수집이 모두 성공했고, 배포 실패·발생한 알림·감시 다운이 없다. */
-function quiet(stats: DigestStats, targets: readonly Target[]): boolean {
+/**
+ * 문제가 없던 날인가: 수집이 모두 성공했고, 배포 실패·발생한 알림·감시 다운이 없다.
+ * 가입 숫자를 설정한 사이트는 숫자를 읽었고 24시간 넘게 미인증인 사람이 없어야 한다.
+ */
+function quiet(stats: DigestStats, targets: readonly Target[], signups: DigestSignups): boolean {
   if (stats.runs.ok < EXPECTED_DAILY_RUNS) return false;
   return targets.every((target) => {
     const site = stats.sites[target.id];
-    return !site || (site.deploys.error === 0 && total(site.active) === 0 && site.uptimeDown === 0);
+    const siteQuiet = !site || (site.deploys.error === 0 && total(site.active) === 0 && site.uptimeDown === 0);
+    return siteQuiet && (!target.signups || signups[target.id]?.unconfirmedOver24h === 0);
   });
 }
 
@@ -93,16 +109,19 @@ export function digestMessage(
   day: string,
   targets: readonly Target[],
   stats: DigestStats,
+  signups: DigestSignups = {},
 ): SlackMessage {
   const title = `ops-bot 아침 정리 · ${dayLabel(day)}`;
   const sections = [
     [`*${title}*`, runsLine(stats.runs)].join("\n"),
     ...targets.map((target) => {
       const site = stats.sites[target.id];
-      return site ? siteLines(target, site).join("\n") : `*${escapeSlack(target.name)}*\n• 숫자를 읽지 못함`;
+      const lines = site ? siteLines(target, site) : [`*${escapeSlack(target.name)}*`, "• 숫자를 읽지 못함"];
+      if (target.signups) lines.push(signupLine(signups[target.id]));
+      return lines.join("\n");
     }),
   ];
-  if (quiet(stats, targets)) sections.push("조용한 하루였습니다.");
+  if (quiet(stats, targets, signups)) sections.push("조용한 하루였습니다.");
   return {
     channel,
     text: title,
@@ -110,11 +129,40 @@ export function digestMessage(
   };
 }
 
+/**
+ * 가입 숫자를 설정한 사이트마다 집계 주소를 함께 읽는다. 던지지 않는다: 실패한 사이트는 null이 되고 정리는 그대로 나간다.
+ * 로그에는 사이트 id와 실패 이유만 남긴다(주소·비밀·응답 본문은 남기지 않는다).
+ */
+export async function readSignups(
+  targets: readonly Target[],
+  token: string | null,
+  request: RequestOptions = {},
+): Promise<Record<string, SignupCounts | null>> {
+  const read = async (target: Target, url: string): Promise<[string, SignupCounts | null]> => {
+    if (!token) {
+      console.error(`[digest] ${target.id} 가입 숫자: SIGNUP_STATS_TOKEN을 확인하세요`);
+      return [target.id, null];
+    }
+    try {
+      return [target.id, await fetchSignupCounts(url, token, request)];
+    } catch (error) {
+      console.error(`[digest] ${target.id} 가입 숫자 실패: ${error instanceof SourceError ? error.reason : "internal"}`);
+      return [target.id, null];
+    }
+  };
+  const entries = await Promise.all(
+    targets.flatMap((target) => (target.signups ? [read(target, target.signups.url)] : [])),
+  );
+  return Object.fromEntries(entries);
+}
+
 export type DigestDeps = {
   db: Client;
   targets: readonly Target[];
   slack: { token: string };
   channel: string;
+  // 가입 숫자 집계 주소의 비밀. 없으면 가입 숫자를 설정한 사이트의 줄이 '숫자를 읽지 못함'이 된다.
+  signupStatsToken?: string | null;
   now?: () => Date;
   fetchImpl?: typeof fetch;
 };
@@ -134,13 +182,16 @@ export async function runDigest(deps: DigestDeps): Promise<DigestResult> {
   if (!(await claimDigest(db, day, now))) return { status: "skipped", day };
 
   try {
-    const stats = await readDigestStats(
-      db,
-      targets.map(({ id }) => id),
-      from,
-      to,
-    );
-    await postMessage(digestMessage(channel, day, targets, stats), slack.token, { fetchImpl: deps.fetchImpl });
+    const [stats, signups] = await Promise.all([
+      readDigestStats(
+        db,
+        targets.map(({ id }) => id),
+        from,
+        to,
+      ),
+      readSignups(targets, deps.signupStatsToken ?? null, { fetchImpl: deps.fetchImpl }),
+    ]);
+    await postMessage(digestMessage(channel, day, targets, stats, signups), slack.token, { fetchImpl: deps.fetchImpl });
   } catch (error) {
     await releaseDigest(db, day).catch(() => undefined);
     throw error;

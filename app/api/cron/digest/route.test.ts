@@ -12,16 +12,28 @@ const TARGETS = [
   },
 ];
 
+const SIGNUP_TOKEN = "signup-stats-secret-0123456789abcdef";
+const SIGNUP_URL = "https://site-a.example/api/ops/signup-stats";
+const WITH_SIGNUPS = [{ ...TARGETS[0], signups: { url: SIGNUP_URL } }];
+
 const call = (authorization?: string) =>
   GET(new Request("http://localhost/api/cron/digest", { headers: authorization ? { authorization } : {} }));
 
 describe("GET /api/cron/digest", () => {
   let db: Awaited<ReturnType<typeof createTestDb>>;
-  let slack: { channel?: string; text?: string }[];
+  let slack: { channel?: string; text?: string; blocks?: { text: { text: string } }[] }[];
+  let signupAuth: (string | null)[];
+  let signupResponse: () => Response;
+
+  const slackText = (index = 0) => (slack[index].blocks ?? []).map((block) => block.text.text).join("\n\n");
 
   beforeEach(async () => {
     db = await createTestDb();
     slack = [];
+    signupAuth = [];
+    signupResponse = () => Response.json({ emailSignups: 2, unconfirmedOver24h: 0 });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
     vi.stubEnv("CRON_SECRET", SECRET);
     vi.stubEnv("TURSO_DATABASE_URL", db.url);
     vi.stubEnv("TURSO_AUTH_TOKEN", "");
@@ -33,6 +45,10 @@ describe("GET /api/cron/digest", () => {
     vi.stubEnv("SLACK_DIGEST_CHANNEL", "#ops-digest");
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
+      if (url.toString() === SIGNUP_URL) {
+        signupAuth.push(new Headers(init?.headers).get("authorization"));
+        return signupResponse();
+      }
       if (url.hostname !== "slack.com") throw new Error(`예상하지 못한 요청: ${url.hostname}`);
       slack.push(JSON.parse(String(init?.body ?? "{}")));
       return Response.json({ ok: true, ts: "1.2", channel: "C123" });
@@ -42,6 +58,7 @@ describe("GET /api/cron/digest", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     db.cleanup();
   });
 
@@ -62,6 +79,40 @@ describe("GET /api/cron/digest", () => {
 
     expect(await (await call(`Bearer ${SECRET}`)).json()).toMatchObject({ status: "skipped" });
     expect(slack).toHaveLength(1);
+  });
+
+  it("가입 숫자 주소를 설정하지 않으면 이메일 인증 줄이 없다", async () => {
+    await call(`Bearer ${SECRET}`);
+    expect(slackText()).not.toContain("이메일 인증");
+    expect(signupAuth).toEqual([]);
+  });
+
+  it("가입 숫자 주소와 비밀이 있으면 숫자를 읽어 이메일 인증 줄을 싣는다", async () => {
+    vi.stubEnv("OPS_TARGETS", JSON.stringify(WITH_SIGNUPS));
+    vi.stubEnv("SIGNUP_STATS_TOKEN", SIGNUP_TOKEN);
+    expect(await (await call(`Bearer ${SECRET}`)).json()).toMatchObject({ status: "sent" });
+    expect(signupAuth).toEqual([`Bearer ${SIGNUP_TOKEN}`]);
+    expect(slackText()).toContain("• 이메일 인증: 최근 7일 가입 2명 · 24시간 넘게 미인증 없음");
+    expect(JSON.stringify(slack)).not.toContain(SIGNUP_TOKEN);
+  });
+
+  it("가입 숫자를 읽지 못해도 정리는 보낸다", async () => {
+    vi.stubEnv("OPS_TARGETS", JSON.stringify(WITH_SIGNUPS));
+    vi.stubEnv("SIGNUP_STATS_TOKEN", SIGNUP_TOKEN);
+    signupResponse = () => Response.json({ error: "internal" }, { status: 500 });
+    const response = await call(`Bearer ${SECRET}`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: "sent" });
+    expect(slackText()).toContain("• 이메일 인증: 숫자를 읽지 못함 — 확인 필요");
+  });
+
+  it("비밀이 없거나 형식이 틀리면 사이트에 묻지 않고 정리는 보낸다", async () => {
+    vi.stubEnv("OPS_TARGETS", JSON.stringify(WITH_SIGNUPS));
+    vi.stubEnv("SIGNUP_STATS_TOKEN", "too-short");
+    const response = await call(`Bearer ${SECRET}`);
+    expect(response.status).toBe(200);
+    expect(signupAuth).toEqual([]);
+    expect(slackText()).toContain("• 이메일 인증: 숫자를 읽지 못함 — 확인 필요");
   });
 
   it("채널이 없으면 보내지 않고 disabled로 답한다", async () => {

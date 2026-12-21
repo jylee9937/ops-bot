@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EnvError, loadCollectEnv, loadDigestChannel, loadSentryConfig } from "./env";
+import { EnvError, loadCollectEnv, loadDigestChannel, loadSentryConfig, loadSignupStatsToken } from "./env";
 
 const TARGETS = [
   {
@@ -175,5 +175,28 @@ describe("loadDigestChannel", () => {
     expect(() => loadDigestChannel({ SLACK_DIGEST_CHANNEL: "ops digest" })).toThrow(EnvError);
     expect(() => loadDigestChannel({ SLACK_DIGEST_CHANNEL: "ops-digest" })).toThrow("SLACK_DIGEST_CHANNEL");
     expect(() => loadCollectEnv(env({ SLACK_DIGEST_CHANNEL: "ops digest" }))).not.toThrow();
+  });
+});
+
+describe("loadSignupStatsToken", () => {
+  const TOKEN = "0123456789abcdef0123456789abcdef";
+
+  it("형식에 맞으면 그대로 돌려준다", () => {
+    expect(loadSignupStatsToken({ SIGNUP_STATS_TOKEN: TOKEN })).toBe(TOKEN);
+    expect(loadSignupStatsToken({ SIGNUP_STATS_TOKEN: `Ab_-${TOKEN}` })).toBe(`Ab_-${TOKEN}`);
+  });
+
+  it.each([
+    ["없음", undefined],
+    ["빈 값", ""],
+    ["32자 미만", "short-token"],
+    ["공백·기호", `${TOKEN} x`],
+    ["Bearer 접두어", `Bearer ${TOKEN}`],
+  ])("%s이면 던지지 않고 null(아침 정리를 막지 않는다)", (_label, value) => {
+    expect(loadSignupStatsToken({ SIGNUP_STATS_TOKEN: value })).toBeNull();
+  });
+
+  it("collect 검사에는 영향이 없다", () => {
+    expect(() => loadCollectEnv(env({ SIGNUP_STATS_TOKEN: "bad" }))).not.toThrow();
   });
 });
